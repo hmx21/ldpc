@@ -478,8 +478,8 @@ namespace ldpc {
             }
 
             /**
-             * The flat layout of the minimum-sum kernels, rebuilt if the number of rows, columns or
-             * entries of the parity check matrix changed since it was built.
+             * The flat layout of the minimum-sum kernels, rebuilt whenever the structure of the parity
+             * check matrix changed since it was built (pcm.structure_edits).
              */
             MinSumLayout &min_sum_layout_for_pcm() {
                 if (!this->min_sum_layout.matches(this->pcm)) {

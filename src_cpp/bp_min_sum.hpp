@@ -24,6 +24,8 @@ namespace ldpc::bp {
         int m = -1;
         int n = -1;
         int num_edges = -1;
+        uint64_t structure_edits = 0; // pcm.structure_edits when the layout was built
+        bool built = false;
         std::vector<int> row_begin;    // edges of row r: [row_begin[r], row_begin[r + 1])
         std::vector<int> col_begin;    // column c: col_edges[col_begin[c], col_begin[c + 1])
         std::vector<int> col_edges;    // edge ids, column by column
@@ -51,11 +53,13 @@ namespace ldpc::bp {
 
         template<typename SPARSE>
         bool matches(SPARSE &pcm) const {
-            return this->m == pcm.m && this->n == pcm.n && this->num_edges == pcm.entry_count();
+            return this->built && this->structure_edits == pcm.structure_edits;
         }
 
         template<typename SPARSE>
         void build(SPARSE &pcm) {
+            this->built = true;
+            this->structure_edits = pcm.structure_edits;
             this->m = pcm.m;
             this->n = pcm.n;
             this->num_edges = pcm.entry_count();
