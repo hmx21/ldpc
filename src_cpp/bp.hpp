@@ -193,6 +193,10 @@ namespace ldpc {
 
             std::vector<uint8_t> &bp_decode_parallel(std::vector<uint8_t> &syndrome) {
 
+                if (this->bp_method == MINIMUM_SUM) {
+                    return this->min_sum_decode_parallel(syndrome);
+                }
+
                 this->converge = 0;
 
                 this->initialise_log_domain_bp();
@@ -493,6 +497,100 @@ namespace ldpc {
                         g.bit_to_check[g.col_edges[k]] = this->initial_log_prob_ratios[i];
                     }
                 }
+            }
+
+            /**
+             * Minimum-sum BP with the parallel schedule on the flat layout. Same floating-point
+             * operations in the same order as the minimum-sum branch of the linked-list loop in
+             * bp_decode_parallel (kept for the product-sum method), hence identical results.
+             */
+            std::vector<uint8_t> &min_sum_decode_parallel(std::vector<uint8_t> &syndrome) {
+                MinSumLayout &g = this->min_sum_layout_for_pcm();
+                const int *row_begin = g.row_begin.data();
+                const int *col_begin = g.col_begin.data();
+                const int *col_edges = g.col_edges.data();
+                const int *col_rows = g.col_rows.data();
+                double *bit_to_check = g.bit_to_check.data();
+                double *check_to_bit = g.check_to_bit.data();
+
+                this->converge = false;
+                this->initialise_min_sum(g);
+
+                for (int it = 1; it <= this->maximum_iterations; it++) {
+                    double alpha;
+                    if (this->ms_scaling_factor == 0.0) {
+                        alpha = 1.0 - std::pow(2.0, -1.0 * it);
+                    } else {
+                        alpha = this->ms_scaling_factor;
+                    }
+
+                    //check to bit updates
+                    for (int i = 0; i < this->check_count; i++) {
+                        this->candidate_syndrome[i] = 0;
+                        int total_sgn = syndrome[i];
+                        double temp = std::numeric_limits<double>::max();
+                        for (int e = row_begin[i]; e < row_begin[i + 1]; e++) {
+                            if (bit_to_check[e] <= 0) {
+                                total_sgn += 1;
+                            }
+                            check_to_bit[e] = temp;
+                            double abs_bit_to_check_msg = std::abs(bit_to_check[e]);
+                            if (abs_bit_to_check_msg < temp) {
+                                temp = abs_bit_to_check_msg;
+                            }
+                        }
+                        temp = std::numeric_limits<double>::max();
+                        for (int e = row_begin[i + 1] - 1; e >= row_begin[i]; e--) {
+                            int sgn = total_sgn;
+                            if (bit_to_check[e] <= 0) {
+                                sgn += 1;
+                            }
+                            if (temp < check_to_bit[e]) {
+                                check_to_bit[e] = temp;
+                            }
+                            int message_sign = (sgn % 2 == 0) ? 1.0 : -1.0;
+                            check_to_bit[e] *= message_sign * alpha;
+                            double abs_bit_to_check_msg = std::abs(bit_to_check[e]);
+                            if (abs_bit_to_check_msg < temp) {
+                                temp = abs_bit_to_check_msg;
+                            }
+                        }
+                    }
+
+                    // log probability ratios and hard decisions; the bit to check messages of the next
+                    // iteration are computed in the same pass (they are not used if BP has converged)
+                    for (int i = 0; i < this->bit_count; i++) {
+                        double temp = this->initial_log_prob_ratios[i];
+                        for (int k = col_begin[i]; k < col_begin[i + 1]; k++) {
+                            bit_to_check[col_edges[k]] = temp;
+                            temp += check_to_bit[col_edges[k]];
+                        }
+                        this->log_prob_ratios[i] = temp;
+                        if (temp <= 0) {
+                            this->decoding[i] = 1;
+                            for (int k = col_begin[i]; k < col_begin[i + 1]; k++) {
+                                this->candidate_syndrome[col_rows[k]] ^= 1;
+                            }
+                        } else {
+                            this->decoding[i] = 0;
+                        }
+                        temp = 0;
+                        for (int k = col_begin[i + 1] - 1; k >= col_begin[i]; k--) {
+                            bit_to_check[col_edges[k]] += temp;
+                            temp += check_to_bit[col_edges[k]];
+                        }
+                    }
+
+                    if (std::equal(this->candidate_syndrome.begin(), this->candidate_syndrome.end(),
+                                   syndrome.begin())) {
+                        this->converge = true;
+                    }
+                    this->iterations = it;
+                    if (this->converge) {
+                        return this->decoding;
+                    }
+                }
+                return this->decoding;
             }
 
             /**
