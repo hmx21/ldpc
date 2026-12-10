@@ -39,6 +39,14 @@ namespace ldpc::osd {
 #endif
         }
 
+        inline int popcount(Word x) {
+#if defined(_MSC_VER)
+            return static_cast<int>(__popcnt64(x));
+#else
+            return __builtin_popcountll(x);
+#endif
+        }
+
         inline bool test(const Word *v, int i) { return (v[i >> 6] >> (i & 63)) & 1; }
 
         inline void flip(Word *v, int i) { v[i >> 6] ^= Word{1} << (i & 63); }
@@ -184,11 +192,38 @@ namespace ldpc::osd {
             if (sweep == Sweep::COMBINATION) {
                 const int pair_limit = std::min(osd_order, k);
                 this->dependencies.assign(static_cast<size_t>(pair_limit) * W, 0);
+                // Cheap lower bound for single flips: the pivots of OSD-0 that a candidate clears lower its
+                // weight, every other pivot it flips raises it by at least the smallest pivot weight. A
+                // candidate whose bound exceeds the smallest upper bound so far (with a margin for the
+                // rounding of the bound and of its exact weight) cannot attain the minimum; it is not
+                // weighed further.
+                double min_pivot_weight = std::numeric_limits<double>::infinity(), max_pivot_weight = 0;
+                for (int column: this->pivots) {
+                    min_pivot_weight = std::min(min_pivot_weight, weights[column]);
+                    max_pivot_weight = std::max(max_pivot_weight, weights[column]);
+                }
+                double running_upper = weight0;
+                const Word *osd0_pivots = this->solution.data();
                 for (int i = 0; i < k; i++) {
                     Word *dep = i < pair_limit ? &this->dependencies[static_cast<size_t>(i) * W] : this->scratch.data();
                     this->dependency(this->non_pivots[i], dep);
-                    Candidate c{0, 0, i, -1};
-                    bounds(dep, weights[this->non_pivots[i]], c);
+                    const double free_weight = weights[this->non_pivots[i]];
+                    int flips = 0, cleared = 0;
+                    double cleared_weight = 0;
+                    for (int w = 0; w < W; w++) {
+                        flips += bits::popcount(dep[w]);
+                        for (Word x = dep[w] & osd0_pivots[w]; x; x &= x - 1) {
+                            cleared++;
+                            cleared_weight += weights[this->pivots[64 * w + bits::lowest_bit(x)]];
+                        }
+                    }
+                    const double lower = weight0 + free_weight - cleared_weight + (flips - cleared) * min_pivot_weight;
+                    const double margin = error_per_magnitude * (weight0 + free_weight + flips * max_pivot_weight);
+                    Candidate c{std::numeric_limits<double>::infinity(), 0, i, -1};
+                    if (!(lower - margin > running_upper)) {
+                        bounds(dep, free_weight, c);
+                        running_upper = std::min(running_upper, c.approx + c.error);
+                    }
                     this->candidates.push_back(c);
                 }
                 // pairs reaching past the last non-pivot repeat an earlier candidate (or OSD-0), which never
