@@ -11,6 +11,7 @@
 #include "sort.hpp"
 #include "util.hpp"
 #include "gf2sparse_linalg.hpp"
+#include "osd_exact.hpp"
 
 namespace ldpc::osd{
 
@@ -35,6 +36,17 @@ class OsdDecoder{
         std::vector<std::vector<uint8_t>> osd_candidate_strings;
         std::vector<int> column_ordering;
         ldpc::gf2sparse_linalg::RowReduce<ldpc::bp::BpEntry>* LuDecomposition;
+
+        // Exact fast paths (osd_exact.hpp). `exact_fast_paths = false` forces the sparse LU path; the
+        // results are the same either way.
+        bool exact_fast_paths = true;
+        ExactOsd exact_osd;
+        // the settings the candidate strings were built with by osd_setup
+        OsdMethod setup_method = OSD_OFF;
+        int setup_order = -1;
+        uint64_t setup_structure_edits = 0;
+        // log(1/p) of the channel probabilities they were computed from
+        std::vector<double> exact_weights, exact_weights_probabilities;
         
         OsdDecoder(
             ldpc::bp::BpSparse& parity_check_matrix,
@@ -59,6 +71,9 @@ class OsdDecoder{
         int osd_setup(){
 
             this->osd_candidate_strings.clear();
+            this->setup_method = this->osd_method;
+            this->setup_order = this->osd_order;
+            this->setup_structure_edits = this->pcm.structure_edits;
             
             if(this->osd_method == OSD_OFF) return 0;
 
@@ -107,9 +122,50 @@ class OsdDecoder{
         };
 
 
+        /**
+         * The decoding of the sparse LU path below, computed by ExactOsd, into osd0_decoding and
+         * osdw_decoding. Returns false, changing nothing, where the fast path does not apply: no
+         * solution for the syndrome, syndrome entries other than 0 and 1, channel probabilities outside
+         * (0, 1], or a matrix or OSD settings changed since osd_setup. Expects column_ordering to be set.
+         */
+        bool exact_decode(std::vector<uint8_t>& syndrome) {
+            if(this->osd_method == OSD_OFF) return false;
+            if(static_cast<int>(syndrome.size()) != this->pcm.m) return false;
+            for(auto s: syndrome) if(s > 1) return false;
+            this->exact_osd.prepare(this->pcm);
+
+            if(this->osd_order == 0){
+                if(!this->exact_osd.osd0(this->column_ordering, syndrome, this->osd0_decoding)) return false;
+                this->osdw_decoding = this->osd0_decoding;
+                return true;
+            }
+
+            if(this->setup_method != this->osd_method || this->setup_order != this->osd_order ||
+               this->setup_structure_edits != this->pcm.structure_edits) return false;
+            if(this->exact_weights_probabilities != this->channel_probabilities){
+                this->exact_weights_probabilities = this->channel_probabilities;
+                this->exact_weights.resize(this->channel_probabilities.size());
+                for(size_t i = 0; i < this->channel_probabilities.size(); i++){
+                    this->exact_weights[i] = log(1/this->channel_probabilities[i]);
+                }
+            }
+            if(static_cast<int>(this->exact_weights.size()) != this->pcm.n) return false;
+            for(double w: this->exact_weights) if(!(w >= 0 && w < std::numeric_limits<double>::infinity())) return false;
+
+            ExactOsd::Sweep sweep = ExactOsd::Sweep::NONE;
+            if(this->osd_method == COMBINATION_SWEEP) sweep = ExactOsd::Sweep::COMBINATION;
+            else if(this->osd_method == EXHAUSTIVE) sweep = ExactOsd::Sweep::EXHAUSTIVE;
+            return this->exact_osd.search(this->column_ordering, syndrome, this->exact_weights, sweep, this->osd_order,
+                                          this->k, this->osd0_decoding, this->osdw_decoding);
+        }
+
         std::vector<uint8_t>& decode(std::vector<uint8_t>& syndrome, std::vector<double>& log_prob_ratios) {
 
             ldpc::sort::soft_decision_col_sort(log_prob_ratios, this->column_ordering,bit_count);
+
+            if(this->exact_fast_paths && this->exact_decode(syndrome)){
+                return this->osd_order == 0 ? this->osd0_decoding : this->osdw_decoding;
+            }
 
             if(this->osd_order == 0){
                 this->osd0_decoding = this->osdw_decoding =  this->LuDecomposition->fast_solve(syndrome,this->column_ordering);

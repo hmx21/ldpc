@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <cmath>
+#include <random>
 #include "bp.hpp"
 #include "ldpc.hpp"
 #include "osd.hpp"
@@ -90,6 +92,52 @@ TEST(OsdDecoder, PrintsCorrectly) {
 
 }
 
+
+TEST(OsdDecoder, ExactFastPathsMatchSparseLu) {
+    // random matrices (some rank deficient), tied and distinct log-likelihood ratios, solvable and
+    // unsolvable syndromes: the exact fast paths and the sparse LU path give the same decodings
+    std::mt19937 rng(2024);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    for (int trial = 0; trial < 300; trial++) {
+        int m = 2 + static_cast<int>(rng() % 20);
+        int n = m + 1 + static_cast<int>(rng() % 50);
+        double density = 0.05 + 0.4 * uniform(rng);
+        ldpc::bp::BpSparse pcm(m, n);
+        for (int i = 0; i < m; i++)
+            for (int j = 0; j < n; j++)
+                if (uniform(rng) < density) pcm.insert_entry(i, j);
+        if (trial % 3 == 0) {  // a dependent row
+            for (auto &e: pcm.iterate_row(0)) pcm.insert_entry(m - 1, e.col_index);
+        }
+        vector<double> channel(n);
+        for (auto &p: channel) p = trial % 2 ? 0.01 + 0.2 * uniform(rng) : 0.05;
+        vector<uint8_t> error(n), syndrome;
+        for (auto &e: error) e = uniform(rng) < 0.15;
+        if (trial % 5 == 4) {
+            syndrome.resize(m);  // possibly unsolvable
+            for (auto &s: syndrome) s = rng() % 2;
+        } else {
+            syndrome = pcm.mulvec(error);
+        }
+        vector<double> llrs(n);
+        for (auto &l: llrs) l = trial % 4 == 0 ? std::floor(4 * uniform(rng)) : 10 * uniform(rng) - 3;
+
+        const int k = ldpc::osd::OsdDecoder(pcm, ldpc::osd::OSD_0, 0, channel).k;
+        for (auto [method, order]: vector<pair<ldpc::osd::OsdMethod, int>>{
+                {ldpc::osd::OSD_0, 0}, {ldpc::osd::COMBINATION_SWEEP, 1}, {ldpc::osd::COMBINATION_SWEEP, 4},
+                {ldpc::osd::EXHAUSTIVE, 1}, {ldpc::osd::EXHAUSTIVE, 4}}) {
+            if (order > k) continue;  // osd_setup writes out of bounds then (issue #111)
+            ldpc::osd::OsdDecoder fast(pcm, method, order, channel);
+            ldpc::osd::OsdDecoder slow(pcm, method, order, channel);
+            slow.exact_fast_paths = false;
+            auto fast_decoding = fast.decode(syndrome, llrs);
+            auto slow_decoding = slow.decode(syndrome, llrs);
+            ASSERT_EQ(fast_decoding, slow_decoding) << "trial " << trial << " order " << order;
+            ASSERT_EQ(fast.osd0_decoding, slow.osd0_decoding) << "trial " << trial;
+            ASSERT_EQ(fast.osdw_decoding, slow.osdw_decoding) << "trial " << trial;
+        }
+    }
+}
 
 TEST(OsdDecoder, AllZeroSyndrome) {
     auto pcm = ldpc::bp::BpSparse(4, 4);

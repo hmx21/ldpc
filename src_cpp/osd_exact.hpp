@@ -1,0 +1,413 @@
+#ifndef LDPC_OSD_EXACT_H
+#define LDPC_OSD_EXACT_H
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <vector>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+namespace ldpc::osd {
+
+    namespace bits {
+        using Word = uint64_t;
+
+        inline int words_for(int bit_count) { return (bit_count + 63) / 64; }
+
+        inline int lowest_bit(Word x) {
+#if defined(_MSC_VER)
+            unsigned long index;
+            _BitScanForward64(&index, x);
+            return static_cast<int>(index);
+#else
+            return __builtin_ctzll(x);
+#endif
+        }
+
+        inline int highest_bit(Word x) {
+#if defined(_MSC_VER)
+            unsigned long index;
+            _BitScanReverse64(&index, x);
+            return static_cast<int>(index);
+#else
+            return 63 - __builtin_clzll(x);
+#endif
+        }
+
+        inline bool test(const Word *v, int i) { return (v[i >> 6] >> (i & 63)) & 1; }
+
+        inline void flip(Word *v, int i) { v[i >> 6] ^= Word{1} << (i & 63); }
+
+        inline void xor_into(Word *dst, const Word *src, int words) {
+            for (int w = 0; w < words; w++) dst[w] ^= src[w];
+        }
+
+        inline bool is_zero(const Word *v, int words) {
+            for (int w = 0; w < words; w++)
+                if (v[w]) return false;
+            return true;
+        }
+
+        /** Calls visit(i) for every set bit i of v, in increasing order. */
+        template<typename F>
+        inline void for_each_bit(const Word *v, int words, F visit) {
+            for (int w = 0; w < words; w++) {
+                for (Word x = v[w]; x; x &= x - 1) visit(64 * w + lowest_bit(x));
+            }
+        }
+    } // namespace bits
+
+    /**
+     * Exact fast paths for OsdDecoder: the same decodings as its sparse LU, computed on bit-packed
+     * vectors.
+     *
+     * Elimination inserts the columns of H one at a time, in the soft-decision order, into a fully
+     * reduced echelon basis of its column space: the basis vector with leading row r is zero on every
+     * other leading row, so a column is reduced by the basis vectors of the leading rows it meets
+     * only. Insertion stops once the rank of H is reached; later columns are non-pivots without being
+     * reduced. Each basis vector carries its expression in pivots ("pivot space": bit p stands for the
+     * p-th pivot), so the solution supported on the pivots for a syndrome, and the pivots that
+     * reproduce a non-pivot column, are sums of these expressions over the leading rows the syndrome
+     * or the column meets.
+     *
+     * The pivots are the greedy independent set in the soft-decision order, which is the set the
+     * sparse row reduction finds, and given that set the OSD-0 solution and every candidate of the
+     * search are unique. So they agree with those of the LU, however they are computed.
+     *
+     * The weights are reproduced exactly, too: candidates are first screened with approximate
+     * weights and rigorous bounds on their rounding errors, and every candidate that can reach the
+     * minimum is then weighed as OsdDecoder does (log(1/p) summed in increasing column order). The
+     * first candidate attaining the minimum wins, as in the sequential scan.
+     */
+    class ExactOsd {
+    public:
+        using Word = bits::Word;
+        static constexpr int MAX_EXHAUSTIVE_BITS = 24;
+
+        /** Caches the column structure of the matrix and its rank (rebuilt on structure changes). */
+        template<typename SPARSE>
+        void prepare(SPARSE &pcm) {
+            if (this->built && this->version == pcm.structure_edits) return;
+            this->built = true;
+            this->version = pcm.structure_edits;
+            this->m = pcm.m;
+            this->n = pcm.n;
+            this->words = bits::words_for(std::max(this->m, 1));
+            this->col_begin.assign(this->n + 1, 0);
+            this->col_rows.clear();
+            for (int c = 0; c < this->n; c++) {
+                for (auto &e: pcm.iterate_column(c)) this->col_rows.push_back(e.row_index);
+                this->col_begin[c + 1] = static_cast<int>(this->col_rows.size());
+            }
+            this->basis.assign(static_cast<size_t>(this->m) * this->words, 0);
+            this->comb.assign(static_cast<size_t>(this->m) * this->words, 0);
+            this->has_leading.assign(this->m, 0);
+            this->vec.assign(this->words, 0);
+            this->reduced_syndrome.assign(this->words, 0);
+            this->solution.assign(this->words, 0);
+            this->scratch.assign(this->words, 0);
+            std::vector<int> natural(this->n);
+            std::iota(natural.begin(), natural.end(), 0);
+            this->rank = -1;
+            this->eliminate(natural, nullptr, false);
+            this->rank = static_cast<int>(this->pivots.size());
+        }
+
+        /**
+         * OSD-0 (OsdDecoder with osd_order 0, which uses RowReduce::fast_solve). Returns false, leaving
+         * `out` untouched, if the syndrome has no solution.
+         */
+        bool osd0(const std::vector<int> &order, const std::vector<uint8_t> &syndrome, std::vector<uint8_t> &out) {
+            if (!this->eliminate(order, &syndrome, true)) return false;
+            out.assign(this->n, 0);
+            bits::for_each_bit(this->solution.data(), this->words, [&](int p) { out[this->pivots[p]] = 1; });
+            return true;
+        }
+
+        enum class Sweep {
+            NONE,        // OSD-0 only
+            COMBINATION, // all single non-pivot flips, then pairs among the first `order` non-pivots
+            EXHAUSTIVE   // all nonempty subsets of the first `order` non-pivots, by increasing binary value
+        };
+
+        /**
+         * OSD with a search over non-pivot flips (OsdDecoder with osd_order > 0). `weights` are log(1/p),
+         * finite and nonnegative. Returns false, leaving the outputs untouched, if the syndrome has no
+         * solution, the number of non-pivot columns is not `expected_non_pivots`, or an exhaustive
+         * search would need more than 2^MAX_EXHAUSTIVE_BITS subsets.
+         */
+        bool search(const std::vector<int> &order, const std::vector<uint8_t> &syndrome,
+                    const std::vector<double> &weights, Sweep sweep, int osd_order, int expected_non_pivots,
+                    std::vector<uint8_t> &osd0_out, std::vector<uint8_t> &osdw_out) {
+            if (sweep == Sweep::EXHAUSTIVE && std::min(osd_order, expected_non_pivots) > MAX_EXHAUSTIVE_BITS)
+                return false;
+            if (!this->eliminate(order, &syndrome, false)) return false;
+            const int k = static_cast<int>(this->non_pivots.size());
+            if (k != expected_non_pivots) return false;
+            const int W = this->words;
+
+            // weight of OSD-0, exactly as OsdDecoder computes it, and the change of the approximate
+            // weight when a pivot is flipped
+            this->support.clear();
+            bits::for_each_bit(this->solution.data(), W, [&](int p) { this->support.push_back(this->pivots[p]); });
+            const double weight0 = exact_weight(this->support, weights);
+            this->delta.resize(this->pivots.size());
+            for (size_t p = 0; p < this->pivots.size(); p++) {
+                const double w = weights[this->pivots[p]];
+                this->delta[p] = bits::test(this->solution.data(), static_cast<int>(p)) ? -w : w;
+            }
+            // rounding error bound per unit of total magnitude: both the approximate and the exact
+            // weight are sums of at most n + 2 terms of magnitude at most `magnitude`
+            const double unit = std::numeric_limits<double>::epsilon() / 2;
+            const double error_per_magnitude = 2.5 * (this->n + 4) * unit;
+
+            // approximate weight and error bound of every candidate, in the order of the sweep
+            this->candidates.clear();
+            auto bounds = [&](const Word *pivot_flips, double free_weight, Candidate &c) {
+                double approx = weight0 + free_weight, magnitude = weight0 + free_weight;
+                bits::for_each_bit(pivot_flips, W, [&](int p) {
+                    approx += this->delta[p];
+                    magnitude += weights[this->pivots[p]];
+                });
+                c.approx = approx;
+                c.error = error_per_magnitude * magnitude;
+            };
+
+            if (sweep == Sweep::COMBINATION) {
+                const int pair_limit = std::min(osd_order, k);
+                this->dependencies.assign(static_cast<size_t>(pair_limit) * W, 0);
+                for (int i = 0; i < k; i++) {
+                    Word *dep = i < pair_limit ? &this->dependencies[static_cast<size_t>(i) * W] : this->scratch.data();
+                    this->dependency(this->non_pivots[i], dep);
+                    Candidate c{0, 0, i, -1};
+                    bounds(dep, weights[this->non_pivots[i]], c);
+                    this->candidates.push_back(c);
+                }
+                // pairs reaching past the last non-pivot repeat an earlier candidate (or OSD-0), which never
+                // replaces the minimum
+                for (int i = 0; i < pair_limit; i++) {
+                    for (int j = i + 1; j < pair_limit; j++) {
+                        std::copy_n(&this->dependencies[static_cast<size_t>(i) * W], W, this->scratch.data());
+                        bits::xor_into(this->scratch.data(), &this->dependencies[static_cast<size_t>(j) * W], W);
+                        Candidate c{0, 0, i, j};
+                        bounds(this->scratch.data(), weights[this->non_pivots[i]] + weights[this->non_pivots[j]], c);
+                        this->candidates.push_back(c);
+                    }
+                }
+            } else if (sweep == Sweep::EXHAUSTIVE) {
+                // subsets with bits at or past the last non-pivot repeat an earlier subset (or OSD-0), which
+                // never replaces the minimum
+                const int bits_used = std::min(osd_order, k);
+                this->dependencies.assign(static_cast<size_t>(bits_used) * W, 0);
+                for (int i = 0; i < bits_used; i++)
+                    this->dependency(this->non_pivots[i], &this->dependencies[static_cast<size_t>(i) * W]);
+                const int subsets = 1 << bits_used;
+                this->candidates.assign(subsets > 0 ? subsets - 1 : 0, Candidate{0, 0, 0, -1});
+                // Gray code walk: `scratch` holds the pivot flips of the current subset
+                std::fill(this->scratch.begin(), this->scratch.end(), 0);
+                int subset = 0;
+                for (int t = 1; t < subsets; t++) {
+                    const int flipped = bits::lowest_bit(static_cast<Word>(t));
+                    subset ^= 1 << flipped;
+                    bits::xor_into(this->scratch.data(), &this->dependencies[static_cast<size_t>(flipped) * W], W);
+                    double free_weight = 0.0;
+                    for (int i = 0; i < bits_used; i++)
+                        if ((subset >> i) & 1) free_weight += weights[this->non_pivots[i]];
+                    Candidate &c = this->candidates[subset - 1]; // stored by subset value: the order of the sweep
+                    c.a = subset;
+                    bounds(this->scratch.data(), free_weight, c);
+                }
+            }
+
+            // a candidate can attain the minimum only if its lower bound is at most the smallest upper bound
+            double upper = weight0;
+            for (const Candidate &c: this->candidates) upper = std::min(upper, c.approx + c.error);
+
+            double best = weight0;
+            int best_index = -1;
+            for (size_t index = 0; index < this->candidates.size(); index++) {
+                const Candidate &c = this->candidates[index];
+                if (!(c.approx - c.error <= upper)) continue;
+                this->candidate_support(c, sweep);
+                const double weight = exact_weight(this->support, weights);
+                if (weight < best) {
+                    best = weight;
+                    best_index = static_cast<int>(index);
+                }
+            }
+
+            osd0_out.assign(this->n, 0);
+            bits::for_each_bit(this->solution.data(), W, [&](int p) { osd0_out[this->pivots[p]] = 1; });
+            osdw_out.assign(this->n, 0);
+            if (best_index < 0) {
+                osdw_out = osd0_out;
+            } else {
+                this->candidate_support(this->candidates[best_index], sweep);
+                for (int c: this->support) osdw_out[c] = 1;
+            }
+            return true;
+        }
+
+    private:
+        struct Candidate {
+            double approx, error;
+            int a, b; // combination sweep: non-pivot indices (b = -1 for singles); exhaustive: the subset in a
+        };
+
+        // structure of H
+        bool built = false;
+        uint64_t version = 0;
+        int m = 0, n = 0, words = 1, rank = -1;
+        std::vector<int> col_begin, col_rows;
+
+        // elimination state: basis vectors and their expressions in pivots, indexed by leading row
+        std::vector<Word> basis, comb;
+        std::vector<uint8_t> has_leading;
+        std::vector<int> leading_rows, used_rows;
+        std::vector<int> pivots, non_pivots;
+        std::vector<Word> vec, reduced_syndrome, solution, scratch, dependencies;
+
+        // search state
+        std::vector<double> delta;
+        std::vector<Candidate> candidates;
+        std::vector<int> support;
+
+        static double exact_weight(std::vector<int> &columns, const std::vector<double> &weights) {
+            std::sort(columns.begin(), columns.end());
+            double weight = 0;
+            for (int c: columns) weight += weights[c];
+            return weight;
+        }
+
+        /** The pivots that reproduce `column` (which must lie in the span of the pivots). */
+        void dependency(int column, Word *out) const {
+            std::fill_n(out, this->words, 0);
+            for (int k = this->col_begin[column]; k < this->col_begin[column + 1]; k++) {
+                const int row = this->col_rows[k];
+                if (this->has_leading[row])
+                    bits::xor_into(out, &this->comb[static_cast<size_t>(row) * this->words], this->words);
+            }
+        }
+
+        /** The columns of the candidate `c`, unsorted, in `support`. */
+        void candidate_support(const Candidate &c, Sweep sweep) {
+            const int W = this->words;
+            std::copy_n(this->solution.data(), W, this->vec.data());
+            this->support.clear();
+            auto flip_non_pivot = [&](int i) {
+                if (sweep == Sweep::COMBINATION && i >= static_cast<int>(this->dependencies.size()) / W) {
+                    this->dependency(this->non_pivots[i], this->scratch.data());
+                    bits::xor_into(this->vec.data(), this->scratch.data(), W);
+                } else {
+                    bits::xor_into(this->vec.data(), &this->dependencies[static_cast<size_t>(i) * W], W);
+                }
+                this->support.push_back(this->non_pivots[i]);
+            };
+            if (sweep == Sweep::COMBINATION) {
+                flip_non_pivot(c.a);
+                if (c.b >= 0) flip_non_pivot(c.b);
+            } else {
+                for (int i = 0; (c.a >> i) != 0; i++)
+                    if ((c.a >> i) & 1) flip_non_pivot(i);
+            }
+            bits::for_each_bit(this->vec.data(), W, [&](int p) { this->support.push_back(this->pivots[p]); });
+        }
+
+        /**
+         * Inserts the column (as `vec`) into the basis. Returns whether it became a pivot (with pivot
+         * index `new_pivot`); its leading row is then in `last_leading`.
+         */
+        bool insert(int column, int new_pivot) {
+            const int W = this->words;
+            std::fill_n(this->vec.data(), W, 0);
+            this->used_rows.clear();
+            for (int k = this->col_begin[column]; k < this->col_begin[column + 1]; k++) {
+                const int row = this->col_rows[k];
+                bits::flip(this->vec.data(), row);
+                if (this->has_leading[row]) this->used_rows.push_back(row);
+            }
+            // the basis is fully reduced, so clearing the leading rows the column meets leaves a vector
+            // that is zero on every leading row
+            for (int row: this->used_rows)
+                bits::xor_into(this->vec.data(), &this->basis[static_cast<size_t>(row) * W], bits::words_for(row + 1));
+            int lane = W - 1;
+            while (lane >= 0 && this->vec[lane] == 0) lane--;
+            if (lane < 0) return false;
+
+            const int leading = 64 * lane + bits::highest_bit(this->vec[lane]);
+            Word *combination = &this->comb[static_cast<size_t>(leading) * W];
+            std::fill_n(combination, W, 0);
+            for (int row: this->used_rows)
+                bits::xor_into(combination, &this->comb[static_cast<size_t>(row) * W], W);
+            bits::flip(combination, new_pivot);
+            std::copy_n(this->vec.data(), W, &this->basis[static_cast<size_t>(leading) * W]);
+            // keep the basis fully reduced: clear the new leading row from the basis vectors that have it
+            // (only those with a higher leading row can)
+            const Word mask = Word{1} << (leading & 63);
+            for (int row: this->leading_rows) {
+                if (row < leading) continue;
+                Word *other = &this->basis[static_cast<size_t>(row) * W];
+                if (!(other[lane] & mask)) continue;
+                bits::xor_into(other, this->vec.data(), lane + 1);
+                bits::xor_into(&this->comb[static_cast<size_t>(row) * W], combination, W);
+            }
+            this->has_leading[leading] = 1;
+            this->leading_rows.push_back(leading);
+            this->last_leading = leading;
+            return true;
+        }
+
+        int last_leading = -1;
+
+        /**
+         * Splits the columns, in `order`, into pivots and non-pivots. With a syndrome, also computes its
+         * solution on the pivots (`solution`, in pivot space) and returns whether it exists; with
+         * `stop_when_solved` elimination stops as soon as the syndrome lies in the span of the pivots
+         * found so far (the solution is then already complete).
+         */
+        bool eliminate(const std::vector<int> &order, const std::vector<uint8_t> *syndrome, bool stop_when_solved) {
+            const int W = this->words;
+            std::fill(this->has_leading.begin(), this->has_leading.end(), 0);
+            this->leading_rows.clear();
+            this->pivots.clear();
+            this->non_pivots.clear();
+            std::fill(this->solution.begin(), this->solution.end(), 0);
+            std::fill(this->reduced_syndrome.begin(), this->reduced_syndrome.end(), 0);
+            bool solved = true;
+            if (syndrome) {
+                for (int r = 0; r < this->m; r++)
+                    if ((*syndrome)[r]) bits::flip(this->reduced_syndrome.data(), r);
+                solved = bits::is_zero(this->reduced_syndrome.data(), W);
+            }
+            for (int column: order) {
+                const bool full = this->rank >= 0 && static_cast<int>(this->pivots.size()) == this->rank;
+                if (full || (stop_when_solved && solved)) {
+                    if (!stop_when_solved) this->non_pivots.push_back(column);
+                    continue;
+                }
+                const int new_pivot = static_cast<int>(this->pivots.size());
+                if (!this->insert(column, new_pivot)) {
+                    this->non_pivots.push_back(column);
+                    continue;
+                }
+                this->pivots.push_back(column);
+                if (syndrome && bits::test(this->reduced_syndrome.data(), this->last_leading)) {
+                    // the new basis vector is zero on the earlier leading rows, so the reduced syndrome stays
+                    // zero on all leading rows
+                    bits::xor_into(this->reduced_syndrome.data(), this->vec.data(), W);
+                    bits::xor_into(this->solution.data(), &this->comb[static_cast<size_t>(this->last_leading) * W], W);
+                    solved = bits::is_zero(this->reduced_syndrome.data(), W);
+                }
+            }
+            return bits::is_zero(this->reduced_syndrome.data(), W);
+        }
+    };
+
+} // namespace ldpc::osd
+
+#endif
