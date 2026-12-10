@@ -22,6 +22,7 @@ cdef extern from "osd.hpp" namespace "ldpc::osd" nogil:
         vector[uint8_t] osdw_decoding
         OsdMethod osd_method
         int osd_setup()
+        bool defer_candidate_strings
         int osd_method
         int osd_order
 

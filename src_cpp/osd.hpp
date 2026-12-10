@@ -45,6 +45,13 @@ class OsdDecoder{
         OsdMethod setup_method = OSD_OFF;
         int setup_order = -1;
         uint64_t setup_structure_edits = 0;
+        int setup_k = 0;
+        bool candidate_strings_built = false;
+        // With `defer_candidate_strings`, osd_setup leaves osd_candidate_strings empty and the sparse LU
+        // path builds it on first use (it takes O(k^2) memory for OSD-CS, k = n - rank(H), and the exact
+        // fast paths do not need it). The Python decoders set it; by default the strings are built in
+        // osd_setup, as before.
+        bool defer_candidate_strings = false;
         // log(1/p) of the channel probabilities they were computed from
         std::vector<double> exact_weights, exact_weights_probabilities;
         
@@ -71,6 +78,7 @@ class OsdDecoder{
         int osd_setup(){
 
             this->osd_candidate_strings.clear();
+            this->candidate_strings_built = false;
             this->setup_method = this->osd_method;
             this->setup_order = this->osd_order;
             this->setup_structure_edits = this->pcm.structure_edits;
@@ -79,22 +87,37 @@ class OsdDecoder{
 
             this->LuDecomposition = new ldpc::gf2sparse_linalg::RowReduce<ldpc::bp::BpEntry>(this->pcm);
             this->column_ordering.resize(this->pcm.n);
-            int osd_candidate_string_count;
             this->LuDecomposition->rref(false,true); 
             this->k = this->pcm.n - this->LuDecomposition->rank;
+            this->setup_k = this->k;
 
-            if(this->osd_method == OSD_0 || this->osd_order==0){
-                return 1;
+            if(!this->defer_candidate_strings){
+                this->build_candidate_strings();
+            }
+            return 1;
+        }
+
+        /** Builds osd_candidate_strings for the settings of the last osd_setup, if not built yet. */
+        void build_candidate_strings(){
+            if(this->candidate_strings_built) return;
+            this->candidate_strings_built = true;
+            this->osd_candidate_strings.clear();
+            const int k = this->setup_k;
+            const int osd_order = this->setup_order;
+            int osd_candidate_string_count;
+
+            if(this->setup_method == OSD_OFF || this->setup_method == OSD_0 || osd_order==0){
+                return;
             }
 
-            if(this->osd_method == EXHAUSTIVE){
-                osd_candidate_string_count = pow(2,this->osd_order);
+            if(this->setup_method == EXHAUSTIVE){
+                osd_candidate_string_count = pow(2,osd_order);
                 for(int i=1; i<osd_candidate_string_count; i++){
                     this->osd_candidate_strings.push_back(ldpc::util::decimal_to_binary_reverse(i,k));
                 }
             }
 
-            if(this->osd_method == COMBINATION_SWEEP){
+            if(this->setup_method == COMBINATION_SWEEP){
                 for(int i=0; i<k; i++) {
                     std::vector<uint8_t> osd_candidate;
                     osd_candidate.resize(k,0);
@@ -102,8 +125,8 @@ class OsdDecoder{
                     this->osd_candidate_strings.push_back(osd_candidate);
                 }
 
-                for(int i = 0; i<this->osd_order;i++){
-                    for(int j = 0; j<this->osd_order; j++){
+                for(int i = 0; i<osd_order;i++){
+                    for(int j = 0; j<osd_order; j++){
                         if(j<=i) continue;
                         std::vector<uint8_t> osd_candidate;
                         osd_candidate.resize(k,0);
@@ -114,7 +137,6 @@ class OsdDecoder{
                 }
 
             }
-            return 1;
         }
 
         ~OsdDecoder(){
@@ -208,6 +230,7 @@ class OsdDecoder{
                 this->LuDecomposition->U.remove(*e);
             }
             
+            this->build_candidate_strings();
             for(auto& candidate_string: this->osd_candidate_strings){
 
                 auto t_syndrome = syndrome;

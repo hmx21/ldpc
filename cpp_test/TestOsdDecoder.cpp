@@ -130,11 +130,22 @@ TEST(OsdDecoder, ExactFastPathsMatchSparseLu) {
             ldpc::osd::OsdDecoder fast(pcm, method, order, channel);
             ldpc::osd::OsdDecoder slow(pcm, method, order, channel);
             slow.exact_fast_paths = false;
+            // the sparse LU path with candidate strings built on first use
+            ldpc::osd::OsdDecoder deferred(pcm, ldpc::osd::OSD_OFF, 0, channel);
+            deferred.osd_method = method;
+            deferred.osd_order = order;
+            deferred.defer_candidate_strings = true;
+            deferred.osd_setup();
+            ASSERT_TRUE(deferred.osd_candidate_strings.empty());
+            deferred.exact_fast_paths = false;
             auto fast_decoding = fast.decode(syndrome, llrs);
             auto slow_decoding = slow.decode(syndrome, llrs);
+            auto deferred_decoding = deferred.decode(syndrome, llrs);
             ASSERT_EQ(fast_decoding, slow_decoding) << "trial " << trial << " order " << order;
             ASSERT_EQ(fast.osd0_decoding, slow.osd0_decoding) << "trial " << trial;
             ASSERT_EQ(fast.osdw_decoding, slow.osdw_decoding) << "trial " << trial;
+            ASSERT_EQ(deferred_decoding, slow_decoding) << "trial " << trial << " order " << order;
+            ASSERT_EQ(deferred.osd_candidate_strings, slow.osd_candidate_strings) << "trial " << trial;
         }
     }
 }

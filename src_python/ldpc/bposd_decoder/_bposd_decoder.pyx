@@ -67,6 +67,8 @@ cdef class BpOsdDecoder(BpDecoderBase):
 
         self.input_vector_type = "syndrome"
 
+        # the candidate strings of the sparse LU path are only built if that path is taken
+        self.osdD.defer_candidate_strings = True
         self.osdD.osd_setup()
 
         self.MEMORY_ALLOCATED=True
