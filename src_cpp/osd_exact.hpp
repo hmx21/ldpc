@@ -115,6 +115,13 @@ namespace ldpc::osd {
             this->basis.assign(static_cast<size_t>(this->m) * this->words, 0);
             this->comb.assign(static_cast<size_t>(this->m) * this->words, 0);
             this->has_leading.assign(this->m, 0);
+            this->mask_words = bits::words_for(this->words);
+            this->nonzero_words.assign(static_cast<size_t>(this->m) * this->mask_words, 0);
+            this->touched.assign(this->mask_words, 0);
+            this->reduced.assign(this->words, 0);
+            this->holders.assign(static_cast<size_t>(this->m) * this->words, 0);
+            this->holders_stamp.assign(this->m, 0);
+            this->stamp = 0;
             this->vec.assign(this->words, 0);
             this->reduced_syndrome.assign(this->words, 0);
             this->solution.assign(this->words, 0);
@@ -315,7 +322,17 @@ namespace ldpc::osd {
         // elimination state: basis vectors and their expressions in pivots, indexed by leading row
         std::vector<Word> basis, comb;
         std::vector<uint8_t> has_leading;
-        std::vector<int> leading_rows, used_rows;
+        // the nonzero words of each basis vector (bit w stands for word w), mask_words per vector
+        int mask_words = 1;
+        std::vector<Word> nonzero_words;
+        // the holders of a row without leading row: the basis vectors (bit r stands for the one with
+        // leading row r) that have it; valid in the elimination numbered holders_stamp[row] only
+        std::vector<Word> holders;
+        std::vector<uint64_t> holders_stamp;
+        uint64_t stamp = 0;
+        // the column being inserted, zero outside the words in `touched`
+        std::vector<Word> reduced, touched;
+        std::vector<int> used_rows, vec_words;
         std::vector<int> pivots, non_pivots;
         std::vector<Word> vec, reduced_syndrome, solution, scratch, dependencies;
 
@@ -366,50 +383,103 @@ namespace ldpc::osd {
         }
 
         /**
-         * Inserts the column (as `vec`) into the basis. Returns whether it became a pivot (with pivot
-         * index `new_pivot`); its leading row is then in `last_leading`.
+         * Inserts the column into the basis. Returns whether it became a pivot (with pivot index
+         * `new_pivot`); its leading row is then in `last_leading`.
+         *
+         * The basis vectors of sparse matrices are sparse, and so are the changes to them, so the work
+         * goes by nonzero words and set bits, not by rows of the basis: a column is reduced by the
+         * nonzero words of the basis vectors it meets, and a new basis vector is added to the basis
+         * vectors that have its leading row, which the holders of that row list.
          */
         bool insert(int column, int new_pivot) {
-            const int W = this->words;
-            std::fill_n(this->vec.data(), W, 0);
+            const int W = this->words, M = this->mask_words;
+            bits::for_each_bit(this->touched.data(), M, [&](int w) { this->reduced[w] = 0; });
+            std::fill_n(this->touched.data(), M, 0);
             this->used_rows.clear();
             for (int k = this->col_begin[column]; k < this->col_begin[column + 1]; k++) {
                 const int row = this->col_rows[k];
-                bits::flip(this->vec.data(), row);
+                bits::flip(this->reduced.data(), row);
+                this->touched[row >> 12] |= Word{1} << ((row >> 6) & 63);
                 if (this->has_leading[row]) this->used_rows.push_back(row);
             }
             // the basis is fully reduced, so clearing the leading rows the column meets leaves a vector
             // that is zero on every leading row
-            for (int row: this->used_rows)
-                bits::xor_into(this->vec.data(), &this->basis[static_cast<size_t>(row) * W], bits::words_for(row + 1));
-            int lane = W - 1;
-            while (lane >= 0 && this->vec[lane] == 0) lane--;
+            for (int row: this->used_rows) {
+                const Word *v = &this->basis[static_cast<size_t>(row) * W];
+                const Word *nonzero = &this->nonzero_words[static_cast<size_t>(row) * M];
+                bits::for_each_bit(nonzero, M, [&](int w) { this->reduced[w] ^= v[w]; });
+                for (int i = 0; i < M; i++) this->touched[i] |= nonzero[i];
+            }
+            int lane = -1; // the last nonzero word
+            for (int i = M - 1; i >= 0 && lane < 0; i--) {
+                for (Word x = this->touched[i]; x && lane < 0; x ^= Word{1} << bits::highest_bit(x)) {
+                    const int w = 64 * i + bits::highest_bit(x);
+                    if (this->reduced[w]) lane = w;
+                }
+            }
             if (lane < 0) return false;
 
-            const int leading = 64 * lane + bits::highest_bit(this->vec[lane]);
+            const int leading = 64 * lane + bits::highest_bit(this->reduced[lane]);
+            // the expressions in pivots have no bits past the new pivot
+            const int comb_words = bits::words_for(new_pivot + 1);
             Word *combination = &this->comb[static_cast<size_t>(leading) * W];
             std::fill_n(combination, W, 0);
             for (int row: this->used_rows)
-                bits::xor_into(combination, &this->comb[static_cast<size_t>(row) * W], W);
+                bits::xor_into(combination, &this->comb[static_cast<size_t>(row) * W], comb_words);
             bits::flip(combination, new_pivot);
-            std::copy_n(this->vec.data(), W, &this->basis[static_cast<size_t>(leading) * W]);
-            // keep the basis fully reduced: clear the new leading row from the basis vectors that have it
-            // (only those with a higher leading row can)
-            const Word mask = Word{1} << (leading & 63);
-            for (int row: this->leading_rows) {
-                if (row < leading) continue;
-                Word *other = &this->basis[static_cast<size_t>(row) * W];
-                if (!(other[lane] & mask)) continue;
-                bits::xor_into(other, this->vec.data(), lane + 1);
-                bits::xor_into(&this->comb[static_cast<size_t>(row) * W], combination, W);
+            Word *v = &this->basis[static_cast<size_t>(leading) * W];
+            std::copy_n(this->reduced.data(), W, v);
+            Word *nonzero = &this->nonzero_words[static_cast<size_t>(leading) * M];
+            std::fill_n(nonzero, M, 0);
+            this->vec_words.clear();
+            bits::for_each_bit(this->touched.data(), M, [&](int w) {
+                if (!v[w]) return;
+                bits::flip(nonzero, w);
+                this->vec_words.push_back(w);
+            });
+            // keep the basis fully reduced: clear the new leading row from the basis vectors that have it,
+            // its holders, by adding the new vector to them (only those with a higher leading row can
+            // have it, so the holders start at word `lane`)
+            const Word *cleared = this->holders_of(leading);
+            for (int block = lane; block < W; block++) {
+                for (Word x = cleared[block]; x; x &= x - 1) {
+                    const int other = 64 * block + bits::lowest_bit(x);
+                    Word *other_vector = &this->basis[static_cast<size_t>(other) * W];
+                    Word *other_nonzero = &this->nonzero_words[static_cast<size_t>(other) * M];
+                    for (int w: this->vec_words) {
+                        other_vector[w] ^= v[w];
+                        if (bits::test(other_nonzero, w) != (other_vector[w] != 0)) bits::flip(other_nonzero, w);
+                    }
+                    bits::xor_into(&this->comb[static_cast<size_t>(other) * W], combination, comb_words);
+                }
             }
+            // so the vectors cleared flip every other row of the new vector, which the new vector holds
+            for (int w: this->vec_words) {
+                for (Word x = v[w]; x; x &= x - 1) {
+                    const int row = 64 * w + bits::lowest_bit(x);
+                    if (row == leading) continue;
+                    Word *h = this->holders_of(row);
+                    bits::xor_into(h + lane, cleared + lane, W - lane);
+                    bits::flip(h, leading);
+                }
+            }
+            // no basis vector gets a leading row again: the holders of `leading` are no longer kept
             this->has_leading[leading] = 1;
-            this->leading_rows.push_back(leading);
             this->last_leading = leading;
             return true;
         }
 
         int last_leading = -1;
+
+        /** The holders of `row`, a row without leading row (cleared at its first use in an elimination). */
+        Word *holders_of(int row) {
+            Word *h = &this->holders[static_cast<size_t>(row) * this->words];
+            if (this->holders_stamp[row] != this->stamp) {
+                this->holders_stamp[row] = this->stamp;
+                std::fill_n(h, this->words, 0);
+            }
+            return h;
+        }
 
         /**
          * Splits the columns, in `order`, into pivots and non-pivots. With a syndrome, also computes its
@@ -421,7 +491,7 @@ namespace ldpc::osd {
         bool eliminate(const std::vector<int> &order, const std::vector<uint8_t> *syndrome, int stop_non_pivots) {
             const int W = this->words;
             std::fill(this->has_leading.begin(), this->has_leading.end(), 0);
-            this->leading_rows.clear();
+            this->stamp++;
             this->pivots.clear();
             this->non_pivots.clear();
             std::fill(this->solution.begin(), this->solution.end(), 0);
@@ -452,7 +522,7 @@ namespace ldpc::osd {
                 if (syndrome && bits::test(this->reduced_syndrome.data(), this->last_leading)) {
                     // the new basis vector is zero on the earlier leading rows, so the reduced syndrome stays
                     // zero on all leading rows
-                    bits::xor_into(this->reduced_syndrome.data(), this->vec.data(), W);
+                    bits::xor_into(this->reduced_syndrome.data(), &this->basis[static_cast<size_t>(this->last_leading) * W], W);
                     bits::xor_into(this->solution.data(), &this->comb[static_cast<size_t>(this->last_leading) * W], W);
                     solved = bits::is_zero(this->reduced_syndrome.data(), W);
                 }

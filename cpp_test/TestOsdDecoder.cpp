@@ -151,6 +151,42 @@ TEST(OsdDecoder, ExactFastPathsMatchSparseLu) {
     }
 }
 
+TEST(OsdDecoder, ExactFastPathsMatchSparseLuOnTallMatrix) {
+    // more than 4096 rows, so the word masks of the exact fast paths take several words; the matrix is
+    // block diagonal, which keeps the sparse LU small, and some blocks are rank deficient
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    const int blocks = 69, block_m = 60, block_n = 80;
+    ldpc::bp::BpSparse pcm(blocks * block_m, blocks * block_n);
+    for (int b = 0; b < blocks; b++) {
+        for (int j = 0; j < block_n; j++) {
+            if (b % 7 == 3 && j % 2) continue;
+            for (int i = 0; i < 3; i++) pcm.insert_entry(b * block_m + static_cast<int>(rng() % block_m), b * block_n + j);
+        }
+    }
+    const int n = pcm.n;
+    vector<double> channel(n);
+    for (auto &p: channel) p = 0.01 + 0.1 * uniform(rng);
+    for (auto [method, order]: vector<pair<ldpc::osd::OsdMethod, int>>{
+            {ldpc::osd::OSD_0, 0}, {ldpc::osd::COMBINATION_SWEEP, 3}, {ldpc::osd::EXHAUSTIVE, 3}}) {
+        ldpc::osd::OsdDecoder fast(pcm, method, order, channel);
+        ldpc::osd::OsdDecoder slow(pcm, method, order, channel);
+        slow.exact_fast_paths = false;
+        for (int shot = 0; shot < 3; shot++) {
+            vector<uint8_t> error(n);
+            for (auto &e: error) e = uniform(rng) < 0.02;
+            vector<uint8_t> syndrome = pcm.mulvec(error);
+            vector<double> llrs(n);
+            for (auto &l: llrs) l = 10 * uniform(rng) - 2;
+            fast.decode(syndrome, llrs);
+            ASSERT_TRUE(fast.exact_decode(syndrome)) << "shot " << shot; // the fast path applies
+            slow.decode(syndrome, llrs);
+            ASSERT_EQ(fast.osd0_decoding, slow.osd0_decoding) << "shot " << shot << " order " << order;
+            ASSERT_EQ(fast.osdw_decoding, slow.osdw_decoding) << "shot " << shot << " order " << order;
+        }
+    }
+}
+
 TEST(OsdDecoder, AllZeroSyndrome) {
     auto pcm = ldpc::bp::BpSparse(4, 4);
     for(int i = 0; i<4; i++) pcm.insert_entry(i, i);
