@@ -78,8 +78,8 @@ namespace ldpc::osd {
      * reduced echelon basis of its column space: the basis vector with leading row r is zero on every
      * other leading row, so a column is reduced by the basis vectors of the leading rows it meets
      * only. Insertion stops once the rank of H is reached; later columns are non-pivots without being
-     * reduced. Each basis vector carries its expression in pivots ("pivot space": bit p stands for the
-     * p-th pivot), so the solution supported on the pivots for a syndrome, and the pivots that
+     * reduced (OSD-0 and the exhaustive sweep stop earlier, once they have all they use). Each basis
+     * vector carries its expression in pivots ("pivot space": bit p stands for the p-th pivot), so the solution supported on the pivots for a syndrome, and the pivots that
      * reproduce a non-pivot column, are sums of these expressions over the leading rows the syndrome
      * or the column meets.
      *
@@ -122,7 +122,7 @@ namespace ldpc::osd {
             std::vector<int> natural(this->n);
             std::iota(natural.begin(), natural.end(), 0);
             this->rank = -1;
-            this->eliminate(natural, nullptr, false);
+            this->eliminate(natural, nullptr, -1);
             this->rank = static_cast<int>(this->pivots.size());
         }
 
@@ -134,7 +134,7 @@ namespace ldpc::osd {
          * `out` untouched, if the syndrome has no solution.
          */
         bool osd0(const std::vector<int> &order, const std::vector<uint8_t> &syndrome, std::vector<uint8_t> &out) {
-            if (!this->eliminate(order, &syndrome, true)) return false;
+            if (!this->eliminate(order, &syndrome, 0)) return false;
             out.assign(this->n, 0);
             bits::for_each_bit(this->solution.data(), this->words, [&](int p) { out[this->pivots[p]] = 1; });
             return true;
@@ -149,17 +149,26 @@ namespace ldpc::osd {
         /**
          * OSD with a search over non-pivot flips (OsdDecoder with osd_order > 0). `weights` are log(1/p),
          * finite and nonnegative. Returns false, leaving the outputs untouched, if the syndrome has no
-         * solution, the number of non-pivot columns is not `expected_non_pivots`, or an exhaustive
-         * search would need more than 2^MAX_EXHAUSTIVE_BITS subsets.
+         * solution, the number of non-pivot columns (n - rank of H) is not `expected_non_pivots`, or an
+         * exhaustive search would need more than 2^MAX_EXHAUSTIVE_BITS subsets.
          */
         bool search(const std::vector<int> &order, const std::vector<uint8_t> &syndrome,
                     const std::vector<double> &weights, Sweep sweep, int osd_order, int expected_non_pivots,
                     std::vector<uint8_t> &osd0_out, std::vector<uint8_t> &osdw_out) {
-            if (sweep == Sweep::EXHAUSTIVE && std::min(osd_order, expected_non_pivots) > MAX_EXHAUSTIVE_BITS)
-                return false;
-            if (!this->eliminate(order, &syndrome, false)) return false;
-            const int k = static_cast<int>(this->non_pivots.size());
+            const int k = this->n - this->rank; // the number of non-pivots
             if (k != expected_non_pivots) return false;
+            if (sweep == Sweep::EXHAUSTIVE && std::min(osd_order, k) > MAX_EXHAUSTIVE_BITS) return false;
+            // The combination sweep flips every non-pivot, so it needs the full elimination. The
+            // exhaustive sweep flips only the first min(osd_order, k) non-pivots, and OSD-0 none, so
+            // elimination stops once the syndrome is solved and these non-pivots have been met. The
+            // dependencies of these non-pivots are the same as with the full basis: a non-pivot lies in
+            // the span of the pivots before it, which are independent, so its expression in pivots is
+            // unique; and the basis is fully reduced, so the basis vectors of the leading rows it meets
+            // add up to it at any later stage of the elimination, too.
+            const int needed_non_pivots = sweep == Sweep::COMBINATION ? -1
+                                          : sweep == Sweep::EXHAUSTIVE ? std::max(0, std::min(osd_order, k))
+                                                                       : 0;
+            if (!this->eliminate(order, &syndrome, needed_non_pivots)) return false;
             const int W = this->words;
 
             // weight of OSD-0, exactly as OsdDecoder computes it, and the change of the approximate
@@ -404,11 +413,12 @@ namespace ldpc::osd {
 
         /**
          * Splits the columns, in `order`, into pivots and non-pivots. With a syndrome, also computes its
-         * solution on the pivots (`solution`, in pivot space) and returns whether it exists; with
-         * `stop_when_solved` elimination stops as soon as the syndrome lies in the span of the pivots
-         * found so far (the solution is then already complete).
+         * solution on the pivots (`solution`, in pivot space) and returns whether it exists. With
+         * `stop_non_pivots` >= 0, elimination stops as soon as the syndrome lies in the span of the
+         * pivots found so far (the solution is then already complete) and `stop_non_pivots` non-pivots
+         * have been met: `pivots` and `non_pivots` are then the leading parts of the full split.
          */
-        bool eliminate(const std::vector<int> &order, const std::vector<uint8_t> *syndrome, bool stop_when_solved) {
+        bool eliminate(const std::vector<int> &order, const std::vector<uint8_t> *syndrome, int stop_non_pivots) {
             const int W = this->words;
             std::fill(this->has_leading.begin(), this->has_leading.end(), 0);
             this->leading_rows.clear();
@@ -424,10 +434,13 @@ namespace ldpc::osd {
             }
             // no more pivots once the rank of H is reached (before it is known: min(m, n))
             const int max_pivots = this->rank >= 0 ? this->rank : std::min(this->m, this->n);
+            const bool stops = stop_non_pivots >= 0;
             for (int column: order) {
-                const bool full = static_cast<int>(this->pivots.size()) == max_pivots;
-                if (full || (stop_when_solved && solved)) {
-                    if (!stop_when_solved) this->non_pivots.push_back(column);
+                if (stops && solved && static_cast<int>(this->non_pivots.size()) >= stop_non_pivots) break;
+                if (static_cast<int>(this->pivots.size()) == max_pivots) {
+                    // the reduced syndrome can no longer change
+                    if (stops && !solved) break;
+                    this->non_pivots.push_back(column);
                     continue;
                 }
                 const int new_pivot = static_cast<int>(this->pivots.size());

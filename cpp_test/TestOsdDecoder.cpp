@@ -124,8 +124,9 @@ TEST(OsdDecoder, ExactFastPathsMatchSparseLu) {
 
         const int k = ldpc::osd::OsdDecoder(pcm, ldpc::osd::OSD_0, 0, channel).k;
         for (auto [method, order]: vector<pair<ldpc::osd::OsdMethod, int>>{
-                {ldpc::osd::OSD_0, 0}, {ldpc::osd::COMBINATION_SWEEP, 1}, {ldpc::osd::COMBINATION_SWEEP, 4},
-                {ldpc::osd::EXHAUSTIVE, 1}, {ldpc::osd::EXHAUSTIVE, 4}}) {
+                {ldpc::osd::OSD_0, 0}, {ldpc::osd::OSD_0, 2}, {ldpc::osd::COMBINATION_SWEEP, 1},
+                {ldpc::osd::COMBINATION_SWEEP, 4}, {ldpc::osd::EXHAUSTIVE, 1}, {ldpc::osd::EXHAUSTIVE, 2},
+                {ldpc::osd::EXHAUSTIVE, 4}, {ldpc::osd::EXHAUSTIVE, 7}}) {
             if (order > k) continue;  // osd_setup writes out of bounds then (issue #111)
             ldpc::osd::OsdDecoder fast(pcm, method, order, channel);
             ldpc::osd::OsdDecoder slow(pcm, method, order, channel);
