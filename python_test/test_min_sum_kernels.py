@@ -165,3 +165,23 @@ def test_cached_row_kernel_is_exercised():
     # at least a few of the problems above take the cached-row path of the serial kernel
     assert sum(H.sum() >= 12 * H.shape[0] for _, H, _, _ in PROBLEMS) >= 3
     assert sum(H.sum() < 12 * H.shape[0] for _, H, _, _ in PROBLEMS) >= 3
+
+
+@pytest.mark.parametrize("t,H,priors,syndromes", PROBLEMS[:8], ids=[f"p{p[0]}" for p in PROBLEMS[:8]])
+def test_parallel_first_iteration_cache_follows_channel_updates(t, H, priors, syndromes):
+    # iteration 1 of the parallel schedule reuses messages computed from the initial log-likelihood
+    # ratios; they must be recomputed whenever the channel probabilities or the scaling change
+    rng = np.random.default_rng(100 + t)
+    decoder = BpDecoder(scipy.sparse.csr_matrix(H), error_channel=list(priors), bp_method="minimum_sum",
+                        schedule="parallel", ms_scaling_factor=0.625, max_iter=8)
+    channels = [list(priors), list(rng.uniform(0.01, 0.4, H.shape[1])), list(priors),
+                [0.5] + list(priors[1:]), list(np.full(H.shape[1], 0.5)), list(priors)]
+    for k, channel in enumerate(channels):
+        decoder.update_channel_probs(channel)
+        scaling = [0.625, 0.0, 1.0][k % 3]
+        decoder.ms_scaling_factor = scaling
+        for s in syndromes:
+            if not s.any():
+                continue
+            decoder.decode(s)
+            _check(decoder, reference_parallel(H, channel, s, scaling, 8))

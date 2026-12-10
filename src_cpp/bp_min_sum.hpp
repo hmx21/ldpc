@@ -51,6 +51,18 @@ namespace ldpc::bp {
         // Average row weight from which row summaries are cheaper than rescanning the row.
         static constexpr int CACHED_ROW_WEIGHT = 12;
 
+        /**
+         * Parallel schedule, iteration 1: the bit-to-check messages are the initial log-likelihood
+         * ratios, so before the multiplication by message_sign * alpha each check-to-bit message
+         * depends on the syndrome only through the parity of its sign. Recorded per edge for the
+         * ratios in `first_llrs`; reset whenever the layout is rebuilt.
+         */
+        bool first_cached = false;
+        std::vector<double> first_llrs;       // initial log-likelihood ratios of the cache
+        std::vector<double> first_magnitude;  // check_to_bit before the multiplication
+        std::vector<uint8_t> first_parity;    // parity of sgn for a zero syndrome bit
+        std::vector<uint8_t> zero_syndrome;
+
         template<typename SPARSE>
         bool matches(SPARSE &pcm) const {
             return this->built && this->structure_edits == pcm.structure_edits;
@@ -101,6 +113,10 @@ namespace ldpc::bp {
             this->before.assign(max_degree, 0.0);
             this->cached_rows = this->m > 0 && this->num_edges >= CACHED_ROW_WEIGHT * this->m;
             this->summaries.assign(this->cached_rows ? this->m : 0, RowSummary{});
+            this->first_cached = false;
+            this->first_magnitude.assign(this->num_edges, 0.0);
+            this->first_parity.assign(this->num_edges, 0);
+            this->zero_syndrome.assign(this->m, 0);
         }
 
         /** Recomputes the two smallest magnitudes of row r. */

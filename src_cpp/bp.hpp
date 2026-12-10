@@ -7,6 +7,7 @@
 #include <iterator>
 #include <cmath>
 #include <limits>
+#include <cstring>
 #include <random>
 #include <chrono>
 #include <stdexcept> // required for std::runtime_error
@@ -500,13 +501,92 @@ namespace ldpc {
             }
 
             /**
+             * Check-to-bit messages of one iteration of min_sum_decode_parallel, from the bit-to-check
+             * messages in g (also clears candidate_syndrome). With RECORD, every message is also
+             * recorded before its multiplication by message_sign * alpha, with the parity of sgn,
+             * in g.first_magnitude and g.first_parity.
+             */
+            template<bool RECORD>
+            void min_sum_check_to_bit(MinSumLayout &g, const uint8_t *syndrome, double alpha) {
+                const int *row_begin = g.row_begin.data();
+                const double *bit_to_check = g.bit_to_check.data();
+                double *check_to_bit = g.check_to_bit.data();
+                for (int i = 0; i < this->check_count; i++) {
+                    this->candidate_syndrome[i] = 0;
+                    int total_sgn = syndrome[i];
+                    double temp = std::numeric_limits<double>::max();
+                    for (int e = row_begin[i]; e < row_begin[i + 1]; e++) {
+                        if (bit_to_check[e] <= 0) {
+                            total_sgn += 1;
+                        }
+                        check_to_bit[e] = temp;
+                        double abs_bit_to_check_msg = std::abs(bit_to_check[e]);
+                        if (abs_bit_to_check_msg < temp) {
+                            temp = abs_bit_to_check_msg;
+                        }
+                    }
+                    temp = std::numeric_limits<double>::max();
+                    for (int e = row_begin[i + 1] - 1; e >= row_begin[i]; e--) {
+                        int sgn = total_sgn;
+                        if (bit_to_check[e] <= 0) {
+                            sgn += 1;
+                        }
+                        if (temp < check_to_bit[e]) {
+                            check_to_bit[e] = temp;
+                        }
+                        if (RECORD) {
+                            g.first_magnitude[e] = check_to_bit[e];
+                            g.first_parity[e] = static_cast<uint8_t>(sgn % 2);
+                        }
+                        int message_sign = (sgn % 2 == 0) ? 1.0 : -1.0;
+                        check_to_bit[e] *= message_sign * alpha;
+                        double abs_bit_to_check_msg = std::abs(bit_to_check[e]);
+                        if (abs_bit_to_check_msg < temp) {
+                            temp = abs_bit_to_check_msg;
+                        }
+                    }
+                }
+            }
+
+            /**
+             * Iteration 1 of min_sum_decode_parallel, where the bit-to-check messages are the initial
+             * log-likelihood ratios (as initialise_min_sum leaves them). The row loop then produces,
+             * before the multiplication, the same value every shot, and sgn = syndrome[i] + (a count
+             * that does not depend on the syndrome), whose parity is syndrome[i] + first_parity[e]
+             * (both terms are nonnegative). The row loop is run once with a zero syndrome to record
+             * both, and again whenever the ratios change bit for bit or the layout is rebuilt; each
+             * shot then only performs the multiplication of the original statement.
+             */
+            void min_sum_first_check_to_bit(MinSumLayout &g, std::vector<uint8_t> &syndrome, double alpha) {
+                const size_t llr_bytes = this->initial_log_prob_ratios.size() * sizeof(double);
+                if (!g.first_cached || g.first_llrs.size() != this->initial_log_prob_ratios.size() ||
+                    std::memcmp(g.first_llrs.data(), this->initial_log_prob_ratios.data(), llr_bytes) != 0) {
+                    this->min_sum_check_to_bit<true>(g, g.zero_syndrome.data(), alpha);
+                    g.first_llrs = this->initial_log_prob_ratios;
+                    g.first_cached = true;
+                }
+                const int *row_begin = g.row_begin.data();
+                const double *first_magnitude = g.first_magnitude.data();
+                const uint8_t *first_parity = g.first_parity.data();
+                double *check_to_bit = g.check_to_bit.data();
+                for (int i = 0; i < this->check_count; i++) {
+                    this->candidate_syndrome[i] = 0;
+                    for (int e = row_begin[i]; e < row_begin[i + 1]; e++) {
+                        int sgn = syndrome[i] + first_parity[e];
+                        int message_sign = (sgn % 2 == 0) ? 1.0 : -1.0;
+                        check_to_bit[e] = first_magnitude[e];
+                        check_to_bit[e] *= message_sign * alpha;
+                    }
+                }
+            }
+
+            /**
              * Minimum-sum BP with the parallel schedule on the flat layout. Same floating-point
              * operations in the same order as the minimum-sum branch of the linked-list loop in
              * bp_decode_parallel (kept for the product-sum method), hence identical results.
              */
             std::vector<uint8_t> &min_sum_decode_parallel(std::vector<uint8_t> &syndrome) {
                 MinSumLayout &g = this->min_sum_layout_for_pcm();
-                const int *row_begin = g.row_begin.data();
                 const int *col_begin = g.col_begin.data();
                 const int *col_edges = g.col_edges.data();
                 const int *col_rows = g.col_rows.data();
@@ -525,36 +605,10 @@ namespace ldpc {
                     }
 
                     //check to bit updates
-                    for (int i = 0; i < this->check_count; i++) {
-                        this->candidate_syndrome[i] = 0;
-                        int total_sgn = syndrome[i];
-                        double temp = std::numeric_limits<double>::max();
-                        for (int e = row_begin[i]; e < row_begin[i + 1]; e++) {
-                            if (bit_to_check[e] <= 0) {
-                                total_sgn += 1;
-                            }
-                            check_to_bit[e] = temp;
-                            double abs_bit_to_check_msg = std::abs(bit_to_check[e]);
-                            if (abs_bit_to_check_msg < temp) {
-                                temp = abs_bit_to_check_msg;
-                            }
-                        }
-                        temp = std::numeric_limits<double>::max();
-                        for (int e = row_begin[i + 1] - 1; e >= row_begin[i]; e--) {
-                            int sgn = total_sgn;
-                            if (bit_to_check[e] <= 0) {
-                                sgn += 1;
-                            }
-                            if (temp < check_to_bit[e]) {
-                                check_to_bit[e] = temp;
-                            }
-                            int message_sign = (sgn % 2 == 0) ? 1.0 : -1.0;
-                            check_to_bit[e] *= message_sign * alpha;
-                            double abs_bit_to_check_msg = std::abs(bit_to_check[e]);
-                            if (abs_bit_to_check_msg < temp) {
-                                temp = abs_bit_to_check_msg;
-                            }
-                        }
+                    if (it == 1) {
+                        this->min_sum_first_check_to_bit(g, syndrome, alpha);
+                    } else {
+                        this->min_sum_check_to_bit<false>(g, syndrome.data(), alpha);
                     }
 
                     // log probability ratios and hard decisions; the bit to check messages of the next
