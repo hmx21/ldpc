@@ -118,6 +118,9 @@ namespace ldpc::osd {
             this->rank = static_cast<int>(this->pivots.size());
         }
 
+        /** The rank of the matrix of the last prepare(). */
+        int matrix_rank() const { return this->rank; }
+
         /**
          * OSD-0 (OsdDecoder with osd_order 0, which uses RowReduce::fast_solve). Returns false, leaving
          * `out` untouched, if the syndrome has no solution.
@@ -384,8 +387,10 @@ namespace ldpc::osd {
                     if ((*syndrome)[r]) bits::flip(this->reduced_syndrome.data(), r);
                 solved = bits::is_zero(this->reduced_syndrome.data(), W);
             }
+            // no more pivots once the rank of H is reached (before it is known: min(m, n))
+            const int max_pivots = this->rank >= 0 ? this->rank : std::min(this->m, this->n);
             for (int column: order) {
-                const bool full = this->rank >= 0 && static_cast<int>(this->pivots.size()) == this->rank;
+                const bool full = static_cast<int>(this->pivots.size()) == max_pivots;
                 if (full || (stop_when_solved && solved)) {
                     if (!stop_when_solved) this->non_pivots.push_back(column);
                     continue;

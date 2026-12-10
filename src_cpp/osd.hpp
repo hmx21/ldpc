@@ -87,8 +87,11 @@ class OsdDecoder{
 
             this->LuDecomposition = new ldpc::gf2sparse_linalg::RowReduce<ldpc::bp::BpEntry>(this->pcm);
             this->column_ordering.resize(this->pcm.n);
-            this->LuDecomposition->rref(false,true); 
-            this->k = this->pcm.n - this->LuDecomposition->rank;
+            // k = n - rank(H). The rank comes from the bit-packed elimination of ExactOsd, which caches it
+            // with the column structure for the decodings; the sparse LU path row-reduces H afresh at
+            // every decoding, so it needs nothing from here.
+            this->exact_osd.prepare(this->pcm);
+            this->k = this->pcm.n - this->exact_osd.matrix_rank();
             this->setup_k = this->k;
 
             if(!this->defer_candidate_strings){
