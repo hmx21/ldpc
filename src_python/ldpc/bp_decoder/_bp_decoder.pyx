@@ -43,10 +43,21 @@ cdef BpSparse* Py2BpSparse(pcm):
                     cpcm.insert_entry(i,j)
     elif isinstance(pcm,scipy.sparse.spmatrix):
         rows, cols = pcm.nonzero()
-        for i in range(len(rows)):
-            cpcm.insert_entry(rows[i], cols[i])
+        # Inserting in row-major order appends every entry at the end of its row and of its column, so
+        # each insertion takes constant time. The matrix is the same in any order.
+        keys = rows.astype(np.int64) * n + cols
+        if keys.shape[0] > 1 and not np.all(keys[1:] >= keys[:-1]):
+            order = np.argsort(keys, kind="stable")
+            rows, cols = rows[order], cols[order]
+        insert_entries(cpcm, np.ascontiguousarray(rows, dtype=np.intc), np.ascontiguousarray(cols, dtype=np.intc))
     
     return cpcm
+
+
+cdef void insert_entries(BpSparse* cpcm, const int[::1] rows, const int[::1] cols):
+    cdef Py_ssize_t k
+    for k in range(rows.shape[0]):
+        cpcm.insert_entry(rows[k], cols[k])
 
 cdef coords_to_scipy_sparse(vector[vector[int]]& entries, int m, int n, int entry_count):
 
