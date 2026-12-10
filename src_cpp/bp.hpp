@@ -16,6 +16,7 @@
 #include "sparse_matrix_base.hpp"
 #include "gf2sparse.hpp"
 #include "rng.hpp"
+#include "bp_min_sum.hpp"
 
 namespace ldpc {
     namespace bp {
@@ -73,6 +74,7 @@ namespace ldpc {
             int random_schedule_seed;
             bool random_serial_schedule;
             ldpc::rng::RandomListShuffle<int> rng_list_shuffle;
+            MinSumLayout min_sum_layout; // flat copy of the matrix used by the minimum-sum kernels
 
             BpDecoder(
                     BpSparse &parity_check_matrix,
@@ -448,7 +450,180 @@ namespace ldpc {
 
             }
 
+            /**
+             * Updates the serial schedule at the start of iteration `it`: a new random order, or the
+             * bits sorted by reliability (SERIAL_RELATIVE). Otherwise the order is left unchanged.
+             */
+            void update_serial_schedule(int it) {
+                if (this->random_serial_schedule) {
+                    this->rng_list_shuffle.shuffle(this->serial_schedule_order);
+                } else if (this->schedule == BpSchedule::SERIAL_RELATIVE) {
+                    // resort by LLRs in each iteration to ensure that the most reliable bits are considered first
+                    std::sort(this->serial_schedule_order.begin(), this->serial_schedule_order.end(),
+                              [this, it](int bit1, int bit2) {
+                                  if (it != 1) {
+                                      return this->log_prob_ratios[bit1] > this->log_prob_ratios[bit2];
+                                  } else {
+                                      return std::log(
+                                              (1 - channel_probabilities[bit1]) / channel_probabilities[bit1]) >
+                                             std::log((1 - channel_probabilities[bit2]) /
+                                                      channel_probabilities[bit2]);
+                                  }
+                              });
+                }
+            }
+
+            /**
+             * The flat layout of the minimum-sum kernels, rebuilt if the number of rows, columns or
+             * entries of the parity check matrix changed since it was built.
+             */
+            MinSumLayout &min_sum_layout_for_pcm() {
+                if (!this->min_sum_layout.matches(this->pcm)) {
+                    this->min_sum_layout.build(this->pcm);
+                }
+                return this->min_sum_layout;
+            }
+
+            /** As initialise_log_domain_bp, on the flat layout. */
+            void initialise_min_sum(MinSumLayout &g) {
+                for (int i = 0; i < this->bit_count; i++) {
+                    this->initial_log_prob_ratios[i] = std::log(
+                            (1 - this->channel_probabilities[i]) / this->channel_probabilities[i]);
+                    for (int k = g.col_begin[i]; k < g.col_begin[i + 1]; k++) {
+                        g.bit_to_check[g.col_edges[k]] = this->initial_log_prob_ratios[i];
+                    }
+                }
+            }
+
+            /**
+             * Minimum-sum BP with a serial schedule on the flat layout. Same floating-point operations
+             * in the same order as the minimum-sum branch of bp_decode_serial (kept for the
+             * product-sum method), hence identical results. Differences:
+             *  - the messages into a bit are computed before any of its outgoing messages is
+             *    rewritten (each comes from a different row, so this changes nothing);
+             *  - the syndrome of the hard decisions is maintained incrementally;
+             *  - for long rows (circuit-level matrices) the two smallest magnitudes of every row are
+             *    maintained instead of rescanning the row for every message.
+             */
+            std::vector<uint8_t> &min_sum_decode_serial(std::vector<uint8_t> &syndrome) {
+                MinSumLayout &g = this->min_sum_layout_for_pcm();
+                const int *row_begin = g.row_begin.data();
+                const int *col_begin = g.col_begin.data();
+                const int *col_edges = g.col_edges.data();
+                const int *col_rows = g.col_rows.data();
+                double *bit_to_check = g.bit_to_check.data();
+                double *incoming = g.incoming.data();
+                double *before = g.before.data();
+
+                this->converge = false;
+                this->initialise_min_sum(g);
+
+                // syndrome of the current hard decisions (left over from the previous call until every
+                // bit has been updated), and the number of checks where it differs from `syndrome`
+                std::fill(this->candidate_syndrome.begin(), this->candidate_syndrome.end(), 0);
+                for (int i = 0; i < this->bit_count; i++) {
+                    if (this->decoding[i]) {
+                        for (int k = col_begin[i]; k < col_begin[i + 1]; k++) {
+                            this->candidate_syndrome[col_rows[k]] ^= 1;
+                        }
+                    }
+                }
+                int mismatches = 0;
+                for (int i = 0; i < this->check_count; i++) {
+                    mismatches += this->candidate_syndrome[i] != syndrome[i];
+                }
+                if (g.cached_rows) {
+                    for (int i = 0; i < this->check_count; i++) {
+                        g.summarize_row(i, syndrome[i]);
+                    }
+                }
+
+                for (int it = 1; it <= this->maximum_iterations; it++) {
+                    double alpha;
+                    if (this->ms_scaling_factor == 0.0) {
+                        alpha = 1.0 - std::pow(2.0, -1.0 * it);
+                    } else {
+                        alpha = this->ms_scaling_factor;
+                    }
+                    this->update_serial_schedule(it);
+
+                    for (int bit_index: this->serial_schedule_order) {
+                        const int begin = col_begin[bit_index];
+                        const int degree = col_begin[bit_index + 1] - begin;
+
+                        // check to bit messages into this bit
+                        for (int j = 0; j < degree; j++) {
+                            const int e = col_edges[begin + j];
+                            const int check_index = col_rows[begin + j];
+                            double temp;
+                            int sgn;
+                            if (g.cached_rows) {
+                                const MinSumLayout::RowSummary &summary = g.summaries[check_index];
+                                temp = e == summary.smallest_edge ? summary.second : summary.smallest;
+                                sgn = summary.negatives - static_cast<int>(bit_to_check[e] <= 0);
+                            } else {
+                                sgn = syndrome[check_index];
+                                temp = std::numeric_limits<double>::max();
+                                for (int f = row_begin[check_index]; f < row_begin[check_index + 1]; f++) {
+                                    if (f != e) {
+                                        double abs_bit_to_check_msg = std::abs(bit_to_check[f]);
+                                        if (abs_bit_to_check_msg < temp) {
+                                            temp = abs_bit_to_check_msg;
+                                        }
+                                        if (bit_to_check[f] <= 0) {
+                                            sgn += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            double message_sign = (sgn % 2 == 0) ? 1.0 : -1.0;
+                            incoming[j] = alpha * message_sign * temp;
+                        }
+
+                        double llr = this->initial_log_prob_ratios[bit_index];
+                        for (int j = 0; j < degree; j++) {
+                            const int e = col_edges[begin + j];
+                            before[j] = bit_to_check[e];
+                            bit_to_check[e] = llr;
+                            llr += incoming[j];
+                        }
+                        this->log_prob_ratios[bit_index] = llr;
+                        const uint8_t hard = llr <= 0 ? 1 : 0;
+                        if (hard != this->decoding[bit_index]) {
+                            this->decoding[bit_index] = hard;
+                            for (int j = 0; j < degree; j++) {
+                                const int r = col_rows[begin + j];
+                                mismatches -= this->candidate_syndrome[r] != syndrome[r];
+                                this->candidate_syndrome[r] ^= 1;
+                                mismatches += this->candidate_syndrome[r] != syndrome[r];
+                            }
+                        }
+                        double temp = 0;
+                        for (int j = degree - 1; j >= 0; j--) {
+                            bit_to_check[col_edges[begin + j]] += temp;
+                            temp += incoming[j];
+                        }
+                        if (g.cached_rows) {
+                            for (int j = 0; j < degree; j++) {
+                                const int e = col_edges[begin + j];
+                                g.update_summary(col_rows[begin + j], e, before[j], bit_to_check[e]);
+                            }
+                        }
+                    }
+
+                    this->iterations = it;
+                    if (mismatches == 0) {
+                        this->converge = true;
+                        return this->decoding;
+                    }
+                }
+                return this->decoding;
+            }
+
             std::vector<uint8_t> &bp_decode_serial(std::vector<uint8_t> &syndrome) {
+                if (this->bp_method == MINIMUM_SUM) {
+                    return this->min_sum_decode_serial(syndrome);
+                }
                 int check_index = 0;
                 this->converge = false;
                 // initialise BP
@@ -464,22 +639,7 @@ namespace ldpc {
                         alpha = this->ms_scaling_factor;
                     }
 
-                    if (this->random_serial_schedule) {
-                        this->rng_list_shuffle.shuffle(this->serial_schedule_order);
-                    } else if (this->schedule == BpSchedule::SERIAL_RELATIVE) {
-                        // resort by LLRs in each iteration to ensure that the most reliable bits are considered first
-                        std::sort(this->serial_schedule_order.begin(), this->serial_schedule_order.end(),
-                                  [this, it](int bit1, int bit2) {
-                                      if (it != 1) {
-                                          return this->log_prob_ratios[bit1] > this->log_prob_ratios[bit2];
-                                      } else {
-                                          return std::log(
-                                                  (1 - channel_probabilities[bit1]) / channel_probabilities[bit1]) >
-                                                 std::log((1 - channel_probabilities[bit2]) /
-                                                          channel_probabilities[bit2]);
-                                      }
-                                  });
-                    }
+                    this->update_serial_schedule(it);
 
                     for (int bit_index: this->serial_schedule_order) {
                         double temp = NAN;
