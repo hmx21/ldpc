@@ -78,6 +78,81 @@ def io_test(pcm: Union[scipy.sparse.spmatrix,np.ndarray]):
     return output
 
 
+cdef int copy_binary_vector(object src, vector[uint8_t]& dst, Py_ssize_t length) except -1:
+    """
+    Sets dst[i] = src[i] for i < length and returns whether any of them is nonzero.
+
+    One-dimensional boolean, integer and floating-point numpy arrays (not subclasses, which may
+    override indexing) whose entries all lie in the range of uint8 are copied without a Python
+    call per entry; the result is the same as that of the element-wise conversion (floats are
+    truncated towards zero). Anything else, including entries out of range, goes through the
+    element-wise conversion, which raises the usual errors.
+    """
+    cdef Py_ssize_t i
+    cdef const uint8_t[:] view
+    cdef bint nonzero = False
+    arr = None
+    if type(src) is np.ndarray and src.ndim == 1 and src.shape[0] == length:
+        kind = src.dtype.kind
+        if kind == "b":
+            arr = src.view(np.uint8)
+        elif kind == "u" and src.dtype.itemsize == 1:
+            arr = src
+        elif length == 0:
+            arr = np.zeros(0, dtype=np.uint8)
+        elif kind == "u" or kind == "i":
+            if src.min() >= 0 and src.max() <= 255:
+                arr = src.astype(np.uint8)
+        elif kind == "f":
+            if np.all((src > -1) & (src < 256)):
+                arr = src.astype(np.uint8)
+    if arr is not None:
+        view = arr
+        for i in range(length):
+            dst[i] = view[i]
+            if view[i]:
+                nonzero = True
+        return nonzero
+    for i in range(length):
+        dst[i] = src[i]
+        if dst[i]:
+            nonzero = True
+    return nonzero
+
+
+cdef object uint8_vector_to_numpy(vector[uint8_t]& src, Py_ssize_t length, object dtype):
+    """
+    Returns an array of the given dtype holding src[0], ..., src[length - 1].
+
+    The result equals that of `out = np.zeros(length, dtype=dtype); out[i] = src[i]`.
+    """
+    cdef Py_ssize_t i
+    cdef uint8_t[::1] view
+    out = np.empty(length, dtype=np.uint8)
+    if length > 0:
+        view = out
+        memcpy(&view[0], src.data(), length)
+    dt = np.dtype(dtype)
+    if dt == np.uint8:
+        return out
+    if dt.kind in "biuf":
+        return out.astype(dt)
+    out = np.zeros(length, dtype=dt)
+    for i in range(length):
+        out[i] = src[i]
+    return out
+
+
+cdef object double_vector_to_numpy(vector[double]& src, Py_ssize_t length):
+    """Returns a float64 array holding src[0], ..., src[length - 1]."""
+    cdef double[::1] view
+    out = np.empty(length, dtype=np.float64)
+    if length > 0:
+        view = out
+        memcpy(&view[0], src.data(), length * sizeof(double))
+    return out
+
+
 
 cdef class BpDecoderBase:
 
@@ -283,10 +358,7 @@ cdef class BpDecoderBase:
         Returns:
             np.ndarray: A numpy array containing the current log probability ratio vector.
         """
-        out = np.zeros(self.n)
-        for i in range(self.n):
-            out[i] = self.bpd.log_prob_ratios[i]
-        return out
+        return double_vector_to_numpy(self.bpd.log_prob_ratios, self.n)
 
     @property
     def converge(self) -> bool:
@@ -673,26 +745,20 @@ cdef class BpDecoder(BpDecoderBase):
         cdef int len_input_vector = len(input_vector)
         
         if(self.bpd.bp_input_type == SYNDROME or (self.bpd.bp_input_type == AUTO and len(input_vector)==self.m)):
-            for i in range(len_input_vector):
-                self._syndrome[i] = input_vector[i]
-                if self._syndrome[i]: zero_input_vector = False
+            zero_input_vector = not copy_binary_vector(input_vector, self._syndrome, len_input_vector)
             if zero_input_vector:
                 self.bpd.converge = True
                 return np.zeros(self.bit_count,dtype=DTYPE)
             self.bpd.decode(self._syndrome)
 
         elif(self.bpd.bp_input_type == RECEIVED_VECTOR or (self.bpd.bp_input_type == AUTO and len(input_vector)==self.n)):
-            for i in range(len_input_vector):
-                self._received_vector[i] = input_vector[i]
-                if self._received_vector[i]: zero_input_vector = False
+            zero_input_vector = not copy_binary_vector(input_vector, self._received_vector, len_input_vector)
             if zero_input_vector:
                 self.bpd.converge = True
                 return np.zeros(self.bit_count,dtype=DTYPE)
             self.bpd.decode(self._received_vector)
         
-        out = np.zeros(self.n,dtype=DTYPE)
-        for i in range(self.n): out[i] = self.bpd.decoding[i]
-        return out
+        return uint8_vector_to_numpy(self.bpd.decoding, self.n, DTYPE)
         
 
     @property
@@ -703,10 +769,7 @@ cdef class BpDecoder(BpDecoderBase):
         Returns:
             np.ndarray: A numpy array containing the current decoded output.
         """
-        out = np.zeros(self.n).astype(int)
-        for i in range(self.n):
-            out[i] = self.bpd.decoding[i]
-        return out
+        return uint8_vector_to_numpy(self.bpd.decoding, self.n, int)
 
 
 cdef class SoftInfoBpDecoder(BpDecoderBase):
@@ -806,10 +869,7 @@ cdef class SoftInfoBpDecoder(BpDecoderBase):
         Returns:
             np.ndarray: A numpy array containing the current decoded output.
         """
-        out = np.zeros(self.n).astype(int)
-        for i in range(self.n):
-            out[i] = self.bpd.decoding[i]
-        return out
+        return uint8_vector_to_numpy(self.bpd.decoding, self.n, int)
 
 
 
