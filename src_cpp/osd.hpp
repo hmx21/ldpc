@@ -90,8 +90,14 @@ class OsdDecoder{
             // k = n - rank(H). The rank comes from the bit-packed elimination of ExactOsd, which caches it
             // with the column structure for the decodings; the sparse LU path row-reduces H afresh at
             // every decoding, so it needs nothing from here.
-            this->exact_osd.prepare(this->pcm);
-            this->k = this->pcm.n - this->exact_osd.matrix_rank();
+            if(this->exact_osd.prepare(this->pcm)){
+                this->k = this->pcm.n - this->exact_osd.matrix_rank();
+            }
+            else{
+                // too large for the bit-packed elimination: rank from the sparse row reduction, as before
+                this->LuDecomposition->rref(false,true);
+                this->k = this->pcm.n - this->LuDecomposition->rank;
+            }
             this->setup_k = this->k;
 
             if(!this->defer_candidate_strings){
@@ -151,13 +157,14 @@ class OsdDecoder{
          * The decoding of the sparse LU path below, computed by ExactOsd, into osd0_decoding and
          * osdw_decoding. Returns false, changing nothing, where the fast path does not apply: no
          * solution for the syndrome, syndrome entries other than 0 and 1, channel probabilities outside
-         * (0, 1], or a matrix or OSD settings changed since osd_setup. Expects column_ordering to be set.
+         * (0, 1], a matrix or OSD settings changed since osd_setup, or a matrix whose bit-packed
+         * elimination would need more than exact_osd.max_state_bytes. Expects column_ordering to be set.
          */
         bool exact_decode(std::vector<uint8_t>& syndrome) {
             if(this->osd_method == OSD_OFF) return false;
             if(static_cast<int>(syndrome.size()) != this->pcm.m) return false;
             for(auto s: syndrome) if(s > 1) return false;
-            this->exact_osd.prepare(this->pcm);
+            if(!this->exact_osd.prepare(this->pcm)) return false;
 
             if(this->osd_order == 0){
                 if(!this->exact_osd.osd0(this->column_ordering, syndrome, this->osd0_decoding)) return false;

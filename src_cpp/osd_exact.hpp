@@ -97,10 +97,30 @@ namespace ldpc::osd {
         using Word = bits::Word;
         static constexpr int MAX_EXHAUSTIVE_BITS = 24;
 
-        /** Caches the column structure of the matrix and its rank (rebuilt on structure changes). */
+        /**
+         * Upper bound on the memory of the elimination state, which holds three m x m bit matrices (the
+         * basis, the expressions in pivots and the holders of rows), so grows as 3 m^2 / 8 bytes. Larger
+         * matrices are left to the sparse LU path of OsdDecoder, whose results are the same.
+         */
+        size_t max_state_bytes = size_t(1) << 30;
+
+        static size_t state_bytes(int m) {
+            return 3 * static_cast<size_t>(std::max(m, 0)) * static_cast<size_t>(bits::words_for(std::max(m, 1))) *
+                   sizeof(Word);
+        }
+
+        /**
+         * Caches the column structure of the matrix and its rank (rebuilt on structure changes). Returns
+         * whether the fast paths can be used, that is whether the elimination state of the matrix fits in
+         * max_state_bytes; if not, nothing is allocated (and a previous state is released).
+         */
         template<typename SPARSE>
-        void prepare(SPARSE &pcm) {
-            if (this->built && this->version == pcm.structure_edits) return;
+        bool prepare(SPARSE &pcm) {
+            if (state_bytes(pcm.m) > this->max_state_bytes) {
+                this->release();
+                return false;
+            }
+            if (this->built && this->version == pcm.structure_edits) return true;
             this->built = true;
             this->version = pcm.structure_edits;
             this->m = pcm.m;
@@ -131,6 +151,19 @@ namespace ldpc::osd {
             this->rank = -1;
             this->eliminate(natural, nullptr, -1);
             this->rank = static_cast<int>(this->pivots.size());
+            return true;
+        }
+
+        /** Frees the cached structure and elimination state. */
+        void release() {
+            if (!this->built) return;
+            this->built = false;
+            for (auto *v: {&this->basis, &this->comb, &this->holders, &this->nonzero_words, &this->dependencies}) {
+                v->clear();
+                v->shrink_to_fit();
+            }
+            this->col_rows.clear();
+            this->col_rows.shrink_to_fit();
         }
 
         /** The rank of the matrix of the last prepare(). */

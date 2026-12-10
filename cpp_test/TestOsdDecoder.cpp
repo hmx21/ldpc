@@ -146,6 +146,18 @@ TEST(OsdDecoder, ExactFastPathsMatchSparseLu) {
             ASSERT_EQ(fast.osd0_decoding, slow.osd0_decoding) << "trial " << trial;
             ASSERT_EQ(fast.osdw_decoding, slow.osdw_decoding) << "trial " << trial;
             ASSERT_EQ(deferred_decoding, slow_decoding) << "trial " << trial << " order " << order;
+            // the matrix declared too large for the bit-packed elimination: the sparse LU path is taken,
+            // for the rank in osd_setup as well as for the decodings
+            ldpc::osd::OsdDecoder bounded(pcm, ldpc::osd::OSD_OFF, 0, channel);
+            bounded.exact_osd.max_state_bytes = 0;
+            bounded.osd_method = method;
+            bounded.osd_order = order;
+            bounded.defer_candidate_strings = true;
+            bounded.osd_setup();
+            ASSERT_EQ(bounded.k, fast.k) << "trial " << trial;
+            auto bounded_decoding = bounded.decode(syndrome, llrs);
+            ASSERT_EQ(bounded_decoding, fast_decoding) << "trial " << trial << " order " << order;
+            ASSERT_EQ(bounded.osd0_decoding, fast.osd0_decoding) << "trial " << trial;
             ASSERT_EQ(deferred.osd_candidate_strings, slow.osd_candidate_strings) << "trial " << trial;
         }
     }
