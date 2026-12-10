@@ -275,7 +275,49 @@ TEST(OsdDecoder, DecodeHammingCode) {
     delete osdD;
 }
 
+TEST(OsdDecoder, ColumnSortMatchesQsort) {
+    std::mt19937_64 rng(12345);
+    std::normal_distribution<double> normal(2.0, 4.0);
+    std::vector<double> tied_values = {-0.0, 0.0, 1.5, -1.5, 3.0, -INFINITY, INFINITY, 1e-310, -1e-310};
+    for (int N: {1, 2, 3, 17, 128, 129, 300, 1000, 5000}) {
+        for (int trial = 0; trial < 20; trial++) {
+            for (int tied = 0; tied < 2; tied++) {
+                std::vector<double> values(N);
+                for (auto &v: values) {
+                    v = tied ? tied_values[rng() % tied_values.size()] * (1 + int(rng() % 3)) : normal(rng);
+                }
+                if (tied && N >= 2) {
+                    values[0] = -0.0;
+                    values[N - 1] = 0.0;
+                }
+                auto sorted_values = values;
+                std::sort(sorted_values.begin(), sorted_values.end());
+                bool has_ties = std::adjacent_find(sorted_values.begin(), sorted_values.end()) != sorted_values.end();
+                ASSERT_EQ(has_ties, tied && N >= 2);
 
+                std::vector<int> by_qsort(N), by_sort(N), by_value_then_index(N), expected(N);
+                ldpc::sort::soft_decision_col_qsort(values, by_qsort, N);
+                ldpc::sort::soft_decision_col_sort(values, by_sort, N);
+                ASSERT_TRUE(ldpc::sort::sort_by_value_then_index(values, by_value_then_index, N));
+                for (int i = 0; i < N; i++) expected[i] = i;
+                std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) { return values[a] < values[b]; });
+
+                // The dispatcher always reproduces qsort; sorting by (value, index) does so without ties,
+                // and with ties where qsort is stable (glibc).
+                ASSERT_EQ(by_sort, by_qsort);
+                ASSERT_EQ(by_value_then_index, expected);
+                if (!has_ties || ldpc::sort::QSORT_IS_STABLE) ASSERT_EQ(by_value_then_index, by_qsort);
+
+                // NaN falls back to qsort.
+                values[rng() % N] = NAN;
+                ldpc::sort::soft_decision_col_qsort(values, by_qsort, N);
+                ldpc::sort::soft_decision_col_sort(values, by_sort, N);
+                ASSERT_EQ(by_sort, by_qsort);
+                ASSERT_FALSE(ldpc::sort::sort_by_value_then_index(values, by_value_then_index, N));
+            }
+        }
+    }
+}
 
 int main(int argc, char **argv)
 {
