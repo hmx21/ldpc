@@ -7,6 +7,7 @@ import hashlib, itertools, json, sys
 import numpy as np
 from scipy.sparse import csr_matrix
 from ldpc import BpDecoder, BpOsdDecoder
+from ldpc.mod2 import rank as gf2_rank
 
 pdir, out_path = sys.argv[1], sys.argv[2]
 quick = "--quick" in sys.argv
@@ -82,7 +83,11 @@ for (name, H, pri, S), bp in itertools.product(problems, bp_grid):
         results[f"{name}|BP|{json.dumps(bp, sort_keys=True)}|{np.dtype(dt).name}"] = d.hexdigest()
     if "random_serial_schedule" in bp or bp["bp_method"] == "product_sum" or (big and bp["schedule"] != "parallel" and bp["ms_scaling_factor"] != 0.625):
         continue
+    k = H.shape[1] - gf2_rank(H.toarray()) if not big else None
     for osd in (osd_grid if not big else osd_grid[:2]):
+        # ldpc 2.4.1 writes out of bounds in osd_setup when an OSD-CS order exceeds k (crashes on Linux and Windows)
+        if osd["osd_method"] == "osd_cs" and k is not None and osd["osd_order"] > k:
+            continue
         for dt in ([np.uint8, np.int64] if not big else [np.uint8]):
             dec = BpOsdDecoder(H, **kw, **osd)
             d = hashlib.sha256()

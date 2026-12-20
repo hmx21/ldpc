@@ -13,7 +13,7 @@ cases = {
 }
 res = {}
 for name, s in cases.items():
-    for cls, kw in [(BpDecoder, {}), (BpOsdDecoder, dict(osd_method="osd_cs", osd_order=2))]:
+    for cls, kw in [(BpDecoder, {}), (BpOsdDecoder, dict(osd_method="osd_cs", osd_order=1))]:
         d = cls(H, error_rate=0.1, max_iter=5, **kw)
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")

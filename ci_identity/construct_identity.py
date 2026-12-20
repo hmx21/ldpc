@@ -2,6 +2,7 @@
 import hashlib, json, sys
 import numpy as np, scipy.sparse as sp
 from ldpc import BpDecoder, BpOsdDecoder
+from ldpc.mod2 import rank as gf2_rank
 from ldpc.bp_decoder import io_test
 rng = np.random.default_rng(5)
 res = {}
@@ -24,7 +25,8 @@ for name, H, S in mats:
         h = hashlib.sha256()
         back = io_test(M)
         h.update(np.asarray(back.toarray()).tobytes())
-        for cls, kw in [(BpDecoder, {}), (BpOsdDecoder, dict(osd_method="osd_cs", osd_order=4))]:
+        k = H.shape[1] - gf2_rank(H.toarray()) if H.shape[1] < 1000 else 4
+        for cls, kw in [(BpDecoder, {}), (BpOsdDecoder, dict(osd_method="osd_cs", osd_order=min(4, k)))]:
             d = cls(M, error_rate=0.05, bp_method="ms", max_iter=10, schedule="serial", **kw)
             for s in S:
                 h.update(d.decode(s).tobytes()); h.update(d.log_prob_ratios.tobytes())
