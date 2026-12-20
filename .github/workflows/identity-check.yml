@@ -1,0 +1,83 @@
+# Check branch only (not part of the pull request): builds this tree on each platform and compares
+# every output with the PyPI wheel of ldpc 2.4.1, then runs the Python and C++ test suites.
+name: identity-check
+
+on:
+  push:
+    branches: [ci/fast-bp-osd-check]
+  workflow_dispatch:
+
+jobs:
+  identity:
+    name: identity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest, macos-15-intel]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Reference venv (PyPI wheel ldpc 2.4.1) and new venv (this tree), same numpy and scipy
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then B=Scripts; else B=bin; fi
+          python -m venv ref && python -m venv new
+          ref/$B/python -m pip install -q --only-binary=ldpc "ldpc==2.4.1" numpy scipy
+          NP=$(ref/$B/python -c "import numpy; print(numpy.__version__)")
+          SP=$(ref/$B/python -c "import scipy; print(scipy.__version__)")
+          new/$B/python -m pip install -q "numpy==$NP" "scipy==$SP" pytest
+          new/$B/python -m pip install -q .
+          echo "REF=$PWD/ref/$B/python" >> $GITHUB_ENV
+          echo "NEW=$PWD/new/$B/python" >> $GITHUB_ENV
+          ref/$B/python -c "import ldpc, numpy, scipy; print('ref', ldpc.__file__, numpy.__version__, scipy.__version__)"
+          new/$B/python -c "import ldpc, numpy, scipy; print('new', ldpc.__file__, numpy.__version__, scipy.__version__)"
+      - name: Identity scripts, reference vs new
+        working-directory: ci_identity
+        run: |
+          set -e
+          for tag in ref new; do
+            if [ $tag = ref ]; then py=$REF; else py=$NEW; fi
+            mkdir -p out_$tag
+            $py identity.py problems out_$tag/identity.json
+            $py stress.py out_$tag/stress.json
+            $py osd_stress.py problems out_$tag/osd_stress.json
+            $py edge_inputs.py out_$tag/edge.pkl
+            $py construct_identity.py out_$tag/construct.json
+            $py other_decoders.py out_$tag/other.json
+          done
+          fail=0
+          for f in identity stress osd_stress construct other; do
+            echo "== $f"; $NEW compare_identity.py out_ref/$f.json out_new/$f.json || fail=1
+          done
+          echo "== edge"; $NEW compare_pickle.py out_ref/edge.pkl out_new/edge.pkl || fail=1
+          exit $fail
+      - name: Python tests (the two soft_info failures of 2.4.1 deselected)
+        run: |
+          $NEW -m pytest -q python_test \
+            --deselect python_test/test_soft_info_decoder.py::test_one_errored_syndrome_bit \
+            --deselect python_test/test_soft_info_decoder.py::test_long_rep_code
+
+  cpp:
+    name: C++ tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build and run
+        shell: bash
+        run: |
+          cmake -S . -B build -DBUILD_LDPC_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release -j 4
+          ctest --test-dir build -C Release --output-on-failure -j 4
