@@ -1,5 +1,6 @@
-# Check branch only (not part of the pull request): builds this tree on each platform and compares
-# every output with the PyPI wheel of ldpc 2.4.1, then runs the Python and C++ test suites.
+# Check branch only (not part of the pull request). On each platform, builds this tree ("new") and upstream
+# main d342996 ("src") with the same compiler and compares every output (this decides); the PyPI wheel of
+# ldpc 2.4.1 ("ref") is compared too, for information only. Then runs the Python and C++ test suites.
 name: identity-check
 
 on:
@@ -22,28 +23,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Reference venv (PyPI wheel ldpc 2.4.1) and new venv (this tree), same numpy and scipy
+      - name: Venvs ref (PyPI wheel 2.4.1), new (this tree), src (main d342996 built here), same numpy and scipy
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then B=Scripts; else B=bin; fi
-          python -m venv ref && python -m venv new
+          python -m venv ref && python -m venv new && python -m venv src
+          git worktree add ../main-src d342996
           ref/$B/python -m pip install -q --only-binary=ldpc "ldpc==2.4.1" numpy scipy
           NP=$(ref/$B/python -c "import numpy; print(numpy.__version__)")
           SP=$(ref/$B/python -c "import scipy; print(scipy.__version__)")
           new/$B/python -m pip install -q "numpy==$NP" "scipy==$SP" pytest
           new/$B/python -m pip install -q .
+          src/$B/python -m pip install -q "numpy==$NP" "scipy==$SP"
+          src/$B/python -m pip install -q ../main-src
+          echo "SRC=$PWD/src/$B/python" >> $GITHUB_ENV
           echo "REF=$PWD/ref/$B/python" >> $GITHUB_ENV
           echo "NEW=$PWD/new/$B/python" >> $GITHUB_ENV
           ref/$B/python -c "import ldpc, numpy, scipy; print('ref', ldpc.__file__, numpy.__version__, scipy.__version__)"
           new/$B/python -c "import ldpc, numpy, scipy; print('new', ldpc.__file__, numpy.__version__, scipy.__version__)"
-      - name: Identity scripts, reference vs new
+          src/$B/python -c "import ldpc, numpy, scipy; print('src', ldpc.__file__, numpy.__version__, scipy.__version__)"
+      - name: Identity scripts, main built here (src) vs new; PyPI wheel (ref) for information
         working-directory: ci_identity
         run: |
           set -e
-          for tag in ref new; do
-            if [ $tag = ref ]; then py=$REF; else py=$NEW; fi
+          for tag in src new ref; do
+            if [ $tag = ref ]; then py=$REF; elif [ $tag = src ]; then py=$SRC; else py=$NEW; fi
             mkdir -p out_$tag
             $py identity.py problems out_$tag/identity.json
             $py stress.py out_$tag/stress.json
@@ -52,11 +59,19 @@ jobs:
             $py construct_identity.py out_$tag/construct.json
             $py other_decoders.py out_$tag/other.json
           done
+          echo "######## main built here (src) vs this branch (new): decides"
           fail=0
-          for f in identity stress osd_stress construct other; do
-            echo "== $f"; $NEW compare_identity.py out_ref/$f.json out_new/$f.json || fail=1
+          for f in identity stress osd_stress construct; do
+            echo "== $f"; $NEW compare_identity.py out_src/$f.json out_new/$f.json || fail=1
           done
-          echo "== edge"; $NEW compare_pickle.py out_ref/edge.pkl out_new/edge.pkl || fail=1
+          echo "== edge"; $NEW compare_pickle.py out_src/edge.pkl out_new/edge.pkl || fail=1
+          echo "== other (BP+LSD is nondeterministic upstream: information only)"
+          $NEW compare_identity.py out_src/other.json out_new/other.json || true
+          echo "######## PyPI wheel (ref) vs main built here (src): information only"
+          for f in identity stress osd_stress construct other; do
+            echo "== $f"; $NEW compare_identity.py out_ref/$f.json out_src/$f.json || true
+          done
+          echo "== edge"; $NEW compare_pickle.py out_ref/edge.pkl out_src/edge.pkl || true
           exit $fail
       - name: Python tests (the two soft_info failures of 2.4.1 deselected)
         run: |
@@ -65,19 +80,22 @@ jobs:
             --deselect python_test/test_soft_info_decoder.py::test_long_rep_code
 
   cpp:
-    name: C++ tests (${{ matrix.os }})
+    name: C++ tests (${{ matrix.os }}, ${{ matrix.tree }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+        tree: [branch, main]
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          fetch-depth: 0
       - name: Build and run
         shell: bash
         run: |
+          if [ "${{ matrix.tree }}" = main ]; then git checkout -q d342996; fi
           cmake -S . -B build -DBUILD_LDPC_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release -j 4
           ctest --test-dir build -C Release --output-on-failure -j 4
